@@ -111,7 +111,7 @@ export function normalizeConfig(raw = {}) {
   }
   for (const key of Object.keys(raw)) {
     if (!CONFIG_KEYS.includes(key)) {
-      throw new TypeError(`tool-call-guard: unknown config key \"${key}\"`)
+      throw new TypeError(`tool-call-guard: unknown config key "${key}"`)
     }
   }
 

@@ -1,0 +1,360 @@
+/**
+ * Host-only Tool Call Guard engine. It installs exactly two decision hooks:
+ *   - llm/stream: pass deltas through, hold the terminal finish, validate the
+ *     assembled blocks, and replace malformed successful finishes with the
+ *     custom EMPTY_TOOL_CALL error (or throw from the stream on the last try).
+ *   - agent/request-error: recognize only EMPTY_TOOL_CALL and perform a
+ *     bounded, cancellable retry keyed by session + agent + turn + step.
+ *
+ * No prompt text is injected, no tool result is fabricated, and no session
+ * event is appended by this module.
+ */
+
+import {
+  EMPTY_TOOL_CALL_CODE,
+  createBlockedErrorFinish,
+  createExhaustedFailure,
+  findMalformedToolCalls,
+  normalizeConfig,
+} from './policy.js'
+
+function sessionIdOf(agent) {
+  const value = agent?.session?.id ?? agent?.id
+  return value === undefined || value === null ? undefined : String(value)
+}
+
+/**
+ * Install the guard on a Cordis context.
+ * @param {object} ctx - plugin context exposing on/effect and optional logger.
+ * @param {object} [rawConfig] - config values; omitted fields use the bounded defaults.
+ * @param {object} deps - installed DSH runtime primitives.
+ * @param {(request: object) => boolean} deps.isAgentLoopRequest - exact loop-request identity check.
+ * @param {typeof import('@deepseek-ai/dsh-llm').LlmError} deps.LlmError - runtime error class from dsh-llm.
+ * @param {typeof import('@deepseek-ai/dsh-llm').BlockAssembler} deps.BlockAssembler - native chunk assembler.
+ * @returns {{dispose: () => void}} test-visible disposer mirroring plugin teardown.
+ */
+export function installGuard(ctx, rawConfig, deps) {
+  const config = normalizeConfig(rawConfig)
+  const { isAgentLoopRequest, LlmError, BlockAssembler } = deps ?? {}
+  if (typeof isAgentLoopRequest !== 'function') throw new TypeError('isAgentLoopRequest dependency is required')
+  if (typeof LlmError !== 'function' || typeof LlmError.fromFailure !== 'function') {
+    throw new TypeError('LlmError dependency is required')
+  }
+  if (typeof BlockAssembler !== 'function') throw new TypeError('BlockAssembler dependency is required')
+
+  const logger = deps.logger ?? ctx.logger
+  const lifetime = new AbortController()
+  let disposed = false
+
+  /** @type {Map<string, any>} */
+  const statesByKey = new Map()
+  /** @type {Map<string, any>} */
+  const activeBySession = new Map()
+  /** @type {WeakMap<object, number>} */
+  const agentTokens = new WeakMap()
+  let nextAgentToken = 1
+
+  function tokenFor(agent) {
+    if (agent === null || typeof agent !== 'object') return 0
+    let token = agentTokens.get(agent)
+    if (token === undefined) {
+      token = nextAgentToken
+      nextAgentToken += 1
+      agentTokens.set(agent, token)
+    }
+    return token
+  }
+
+  function stateKey(sessionId, agent, turn, step) {
+    return JSON.stringify([sessionId, tokenFor(agent), turn, step])
+  }
+
+  function log(level, message, ...args) {
+    try {
+      const fn = typeof logger?.[level] === 'function'
+        ? logger[level].bind(logger)
+        : typeof logger?.info === 'function' ? logger.info.bind(logger) : undefined
+      fn?.(message, ...args)
+    } catch {
+      // Logging is an observer and must never alter a guard decision.
+    }
+  }
+
+  function clearState(state) {
+    if (!state || state.cleared) return
+    state.cleared = true
+    if (statesByKey.get(state.key) === state) statesByKey.delete(state.key)
+    if (activeBySession.get(state.sessionId) === state) activeBySession.delete(state.sessionId)
+    try {
+      state.abort.abort()
+    } catch {
+      // AbortController.abort on an old controller is harmless; keep cleanup total.
+    }
+  }
+
+  function clearSessionStates(sessionId) {
+    if (sessionId === undefined) return
+    for (const state of [...statesByKey.values()]) {
+      if (state.sessionId === sessionId) clearState(state)
+    }
+    const active = activeBySession.get(sessionId)
+    if (active !== undefined) clearState(active)
+  }
+
+  function clearAgentStates(agent) {
+    if (agent === null || typeof agent !== 'object') return
+    for (const state of [...statesByKey.values()]) {
+      if (state.agent === agent) clearState(state)
+    }
+    for (const state of [...activeBySession.values()]) {
+      if (state.agent === agent) clearState(state)
+    }
+  }
+
+  function clearAllStates() {
+    for (const state of [...statesByKey.values()]) clearState(state)
+    for (const state of [...activeBySession.values()]) clearState(state)
+    statesByKey.clear()
+    activeBySession.clear()
+  }
+
+  /**
+   * Wait for one retry delay, waking immediately on turn cancellation,
+   * plugin disposal, or state cleanup (turn/step end or agent disposal).
+   * @returns {Promise<boolean>} true only when the whole delay elapsed.
+   */
+  function waitForRetry(delayMs, signal, state) {
+    return new Promise((resolve) => {
+      if (signal?.aborted || lifetime.signal.aborted || state.cleared) {
+        resolve(false)
+        return
+      }
+      let settled = false
+      let timer
+      const finish = (elapsed) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        lifetime.signal.removeEventListener('abort', onAbort)
+        state.abort.signal.removeEventListener('abort', onAbort)
+        resolve(elapsed)
+      }
+      const onAbort = () => finish(false)
+      timer = setTimeout(() => finish(true), delayMs)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      lifetime.signal.addEventListener('abort', onAbort, { once: true })
+      state.abort.signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  function blockedSummary(findings) {
+    return findings.map((finding) => {
+      const missing = [finding.missingId ? 'id' : '', finding.missingName ? 'name' : ''].filter(Boolean).join('+')
+      return `#${finding.position}:${missing}`
+    }).join(',')
+  }
+
+  function guardStream(options, source) {
+    return (async function* guardedStream() {
+      const assembler = new BlockAssembler()
+      const sessionId = options?.sessionId === undefined || options.sessionId === null
+        ? undefined
+        : String(options.sessionId)
+      let heldFinish
+      let finishSeen = false
+
+      for await (const chunk of source) {
+        assembler.push(chunk)
+        if (chunk?.type === 'finish') {
+          heldFinish = chunk
+          finishSeen = true
+          break
+        }
+        // Text, reasoning, tool-call deltas, usage, and block frames are never
+        // buffered behind model completion; consumers see each chunk as it arrives.
+        yield chunk
+      }
+
+      // An adapter-level error/abort already blocks the assistant message.
+      // Preserve its exact finish and let the native retry policies decide.
+      if (finishSeen && (heldFinish.reason?.kind === 'error' || heldFinish.reason?.kind === 'aborted')) {
+        yield heldFinish
+        return
+      }
+
+      // Native BlockAssembler semantics: block-end is authoritative, open
+      // blocks assemble from deltas, and max-tokens drops tool-call blocks.
+      const findings = findMalformedToolCalls(assembler.blocks())
+      if (findings.length === 0) {
+        if (sessionId !== undefined) clearSessionStates(sessionId)
+        if (finishSeen) yield heldFinish
+        return
+      }
+
+      const state = sessionId === undefined ? undefined : activeBySession.get(sessionId)
+      const summary = blockedSummary(findings)
+      log(
+        'warn',
+        'tool-call-guard: blocked malformed tool-call batch (session=%s, retriesUsed=%s, malformed=%s)',
+        sessionId ?? '<none>',
+        state?.retriesUsed ?? 0,
+        summary,
+      )
+
+      // Only the attempt after the entire retry budget was scheduled escalates
+      // here. Throwing from the stream bypasses agent/request-error, so neither
+      // this plugin nor an unbounded built-in always policy can retry the step.
+      if (state !== undefined && state.retriesUsed >= config.maxRetries) {
+        clearState(state)
+        const failure = createExhaustedFailure(config.maxRetries)
+        log(
+          'error',
+          'tool-call-guard: retry budget exhausted (session=%s, turn=%s, step=%s, retries=%s, malformed=%s)',
+          state.sessionId,
+          state.turn,
+          state.step,
+          state.retriesUsed,
+          summary,
+        )
+        throw LlmError.fromFailure(failure)
+      }
+
+      // Hold the original successful finish indefinitely; emit only the
+      // synthetic error finish so no assistant message is committed.
+      yield createBlockedErrorFinish()
+    })()
+  }
+
+  function onStream(options, next) {
+    if (!isAgentLoopRequest(options)) return next()
+    return guardStream(options, next())
+  }
+
+  async function onRequestError(payload, next) {
+    const failure = payload?.failure
+    if (failure?.code !== EMPTY_TOOL_CALL_CODE) return next()
+
+    const agent = payload?.agent
+    const sessionId = sessionIdOf(agent)
+    const signal = payload?.signal
+    if (disposed || lifetime.signal.aborted || signal?.aborted || sessionId === undefined || agent === null || typeof agent !== 'object') {
+      if (sessionId !== undefined) clearSessionStates(sessionId)
+      return undefined
+    }
+
+    const turn = payload.turn
+    const step = payload.step
+    const key = stateKey(sessionId, agent, turn, step)
+    let state = statesByKey.get(key)
+    if (state === undefined) {
+      state = {
+        key,
+        sessionId,
+        agent,
+        turn,
+        step,
+        retriesUsed: 0,
+        cleared: false,
+        abort: new AbortController(),
+      }
+      statesByKey.set(key, state)
+    }
+    // One loop step per Session is sequential; this active pointer lets the
+    // stream layer, which receives only options.sessionId, find the bound key.
+    activeBySession.set(sessionId, state)
+
+    if (state.retriesUsed >= config.maxRetries) {
+      log(
+        'warn',
+        'tool-call-guard: no retries remain (session=%s, turn=%s, step=%s)',
+        sessionId,
+        turn,
+        step,
+      )
+      clearState(state)
+      return undefined
+    }
+
+    const retryNumber = state.retriesUsed + 1
+    const delayMs = config.retryDelaysMs[state.retriesUsed]
+    state.retriesUsed = retryNumber
+    log(
+      'warn',
+      'tool-call-guard: scheduling malformed tool-call recovery (session=%s, turn=%s, step=%s, retry=%s/%s, delayMs=%s)',
+      sessionId,
+      turn,
+      step,
+      retryNumber,
+      config.maxRetries,
+      delayMs,
+    )
+
+    const waited = await waitForRetry(delayMs, signal, state)
+    if (!waited || signal?.aborted || lifetime.signal.aborted || disposed || state.cleared) {
+      log(
+        'info',
+        'tool-call-guard: retry cancelled or superseded (session=%s, turn=%s, step=%s, retry=%s)',
+        sessionId,
+        turn,
+        step,
+        retryNumber,
+      )
+      clearState(state)
+      return undefined
+    }
+
+    log(
+      'info',
+      'tool-call-guard: retrying malformed tool-call step (session=%s, turn=%s, step=%s, retry=%s/%s)',
+      sessionId,
+      turn,
+      step,
+      retryNumber,
+      config.maxRetries,
+    )
+    return { kind: 'retry' }
+  }
+
+  const disposers = []
+  disposers.push(ctx.on('llm/stream', onStream))
+  // Must wrap the rest of the waterfall, including the shipped llm-retry
+  // plugin (registered without prepend): EMPTY_TOOL_CALL is owned here and
+  // never delegated, so always-mode cannot turn exhaustion into a loop.
+  disposers.push(ctx.on('agent/request-error', onRequestError, { prepend: true }))
+  disposers.push(ctx.on('session/event', (session, event) => {
+    if (event?.type === 'turn/start' || event?.type === 'turn/end'
+      || event?.type === 'step/start' || event?.type === 'step/end') {
+      clearSessionStates(String(session?.id))
+    }
+  }))
+  disposers.push(ctx.on('agent/error', (payload) => { clearAgentStates(payload?.agent) }))
+  disposers.push(ctx.on('agent/disposed', (payload) => { clearAgentStates(payload?.agent) }))
+
+  const disposeEffect = ctx.effect(() => () => {
+    if (disposed) return
+    disposed = true
+    for (const dispose of disposers.splice(0)) {
+      try { dispose() } catch { /* keep cleanup total */ }
+    }
+    lifetime.abort(new Error('tool-call-guard plugin disposed'))
+    clearAllStates()
+  }, 'tool-call-guard')
+
+  return {
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const dispose of disposers.splice(0)) {
+        try { dispose() } catch { /* keep cleanup total */ }
+      }
+      lifetime.abort(new Error('tool-call-guard disposed'))
+      clearAllStates()
+      try { disposeEffect?.() } catch { /* already disposed via owning fiber */ }
+    },
+    /** Read-only count for diagnostics/tests; no tool content or prompt is exposed. */
+    activeStateCount() {
+      return statesByKey.size
+    },
+  }
+}
