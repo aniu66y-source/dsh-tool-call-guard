@@ -85,6 +85,8 @@
 
 插件包声明的外部运行时导入只有 DSH 安装自带的 `@deepseek-ai/dsh-llm` 与 `@deepseek-ai/schemastery`；未额外安装 npm 依赖，不修改 DSH 本体。
 
+发布到 npm 后，也可通过 npm 包名 `@aniu66y/dsh-tool-call-guard` 安装（等价于上面的本地目录安装）。
+
 ## 兼容性依据
 
 在已安装的 DSH `0.3.0-rc.2` 上实际核对：
@@ -96,7 +98,7 @@
 
 ## 测试与验收对照
 
-需要 Node.js；DSH 集成测试还需当前 profile 环境中的 `DSH_INSTALL_DIR` / `DSH_NODE_EXECUTABLE`（脚本默认定位本机 Desktop 安装，可用环境变量覆盖）。
+需要 Node.js；DSH 集成测试还需当前 profile 环境中的 `DSH_INSTALL_DIR` / `DSH_NODE_EXECUTABLE`（脚本默认定位本机 Desktop 安装，可用环境变量覆盖）。GitHub CI 只运行 `npm test` 单元测试（无 DSH 运行时，环境差异见「npm 发布」一节）。
 
 ```powershell
 npm test          # 纯策略单元测试，不依赖 DSH 运行时
@@ -142,4 +144,5 @@ npm run test:all  # 依次运行以上两组
 - `cordis.patch.yml`：插入 `tool-call-guard` Host 行。
 - `locale/en.json`、`locale/zh.json`、`icon.svg`：插件管理展示元数据与原创图标。
 - `test/policy.test.mjs`、`test/integration.test.mjs`、`scripts/run-dsh-tests.mjs`、`test/dsh-resolve-hook.mjs`：单元与运行时集成测试。
+- `.github/workflows/ci.yml`、`.github/workflows/publish.yml`：日常安全 CI（测试 + 打包内容检查）与标签触发的 OIDC trusted publishing。
 - 许可证：MIT。

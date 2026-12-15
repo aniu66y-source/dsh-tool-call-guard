@@ -1,11 +1,23 @@
 {
-  "name": "dsh-tool-call-guard",
-  "version": "0.1.0",
-  "description": "Host-only DSH guard that blocks malformed streamed tool calls before session history and recovers with bounded retries.",
-  "license": "MIT",
-  "private": true,
-  "type": "module",
-  "main": "index.js",
+   "name": "@aniu66y/dsh-tool-call-guard",
+   "version": "0.1.0",
+   "description": "Host-only DSH guard that blocks malformed streamed tool calls before session history and recovers with bounded retries.",
+   "license": "MIT",
+   "keywords": [
+     "dsh",
+     "deepseek-harness",
+     "plugin",
+     "tool-call",
+     "guard",
+     "llm"
+   ],
+   "repository": {
+     "type": "git",
+     "url": "git+https://github.com/aniu66y-source/dsh-tool-call-guard.git"
+   },
+   "homepage": "https://github.com/aniu66y-source/dsh-tool-call-guard",
+   "type": "module",
+   "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./icon": "./icon.svg",
@@ -34,6 +46,10 @@
     "test:dsh": "node scripts/run-dsh-tests.mjs",
     "test:all": "npm test && npm run test:dsh"
   },
+   "publishConfig": {
+     "access": "public",
+     "registry": "https://registry.npmjs.org/"
+   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
