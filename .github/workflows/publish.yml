@@ -1,0 +1,51 @@
+# Tag-triggered npm publish via OIDC trusted publishing (no long-lived npm token).
+#
+# Preconditions (configured once on npmjs.com by the package maintainer, see
+# README "npm 发布"):
+#   - Trusted publisher: GitHub Actions, user `aniu66y-source`,
+#     repository `dsh-tool-call-guard`, workflow filename `publish.yml`,
+#     allowed action `npm publish`.
+#   - The npm account must have two-factor authentication enabled (npm policy:
+#     2FA is required for package creation/publishing and settings changes;
+#     the OIDC flow satisfies the strong-authentication requirement).
+#
+# Notes:
+#   - The source GitHub repository is private: provenance attestations are
+#     not generated (npm documented limitation), the publish itself works.
+#   - Only tags matching `v*` trigger this workflow; daily pushes to main
+#     never publish (they run ci.yml instead).
+#   - A newly created trusted publisher must complete its first successful
+#     publish within 2 days, otherwise the configuration expires.
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  id-token: write # Required for OIDC
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false # never use caching in release builds
+
+      - run: npm ci
+
+      - name: Run policy unit tests
+        run: npm test
+
+      - name: Verify packed contents before publish
+        run: npm pack --dry-run
+
+      - name: Publish to npm with OIDC trusted publishing
+        run: npm publish
