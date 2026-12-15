@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Tool Call Guard",
+    "description": "Blocks malformed streamed tool calls (empty or whitespace-only id or name) before they enter session history and retries the step up to 2 times with 500 ms and 1500 ms delays. Valid calls, tool names, and argument validation remain native; exhaustion ends the turn with a clear error."
+  }
+}

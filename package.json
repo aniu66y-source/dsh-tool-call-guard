@@ -1,0 +1,42 @@
+{
+  "name": "dsh-tool-call-guard",
+  "version": "0.1.0",
+  "description": "Host-only DSH guard that blocks malformed streamed tool calls before session history and recovers with bounded retries.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json",
+    "./src/*": "./src/*"
+  },
+  "icon": "./icon.svg",
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "test",
+    "scripts"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "scripts": {
+    "test": "node --test test/policy.test.mjs",
+    "test:dsh": "node scripts/run-dsh-tests.mjs",
+    "test:all": "npm test && npm run test:dsh"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

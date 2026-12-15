@@ -1,0 +1,6 @@
+# Tool Call Guard inserts one Host-only plugin row. Config defaults are supplied
+# by the package's exported Config schema; override them in the profile patch
+# by targeting id: tool-call-guard if a shorter bounded schedule is wanted.
+- insert:
+    - id: tool-call-guard
+      name: dsh-tool-call-guard
