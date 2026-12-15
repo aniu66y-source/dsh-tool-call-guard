@@ -3,4 +3,4 @@
 # by targeting id: tool-call-guard if a shorter bounded schedule is wanted.
 - insert:
     - id: tool-call-guard
-      name: dsh-tool-call-guard
+      name: '@aniu66y/dsh-tool-call-guard'
