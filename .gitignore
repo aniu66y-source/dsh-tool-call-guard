@@ -1,0 +1,11 @@
+# Original design document supplied beside the workspace is intentionally local-only.
+*.docx
+
+# Runtime and editor residue
+node_modules/
+.pnpm-store/
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
