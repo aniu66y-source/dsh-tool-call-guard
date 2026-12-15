@@ -1,6 +1,6 @@
 {
    "name": "@aniu66y/dsh-tool-call-guard",
-   "version": "0.1.0",
+   "version": "0.1.1",
    "description": "Host-only DSH guard that blocks malformed streamed tool calls before session history and recovers with bounded retries.",
    "license": "MIT",
    "keywords": [
