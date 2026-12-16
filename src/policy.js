@@ -10,23 +10,74 @@
 /** Custom failure code carried by guard-generated terminal errors. */
 export const EMPTY_TOOL_CALL_CODE = 'EMPTY_TOOL_CALL'
 
-/** Hard upper bound accepted by configuration. The shipped default is this limit. */
-export const MAX_RETRIES_HARD_LIMIT = 2
+/** Hard upper bound accepted for automatic retries per step. */
+export const MAX_RETRIES_HARD_LIMIT = 5
 
 /** Default number of automatic retries for one session + agent + turn + step. */
 export const DEFAULT_MAX_RETRIES = 2
 
-/** Default retry schedule: first wait 500 ms, then 1500 ms. */
-export const DEFAULT_RETRY_DELAYS_MS = Object.freeze([500, 1500])
+/** Default wait before every automatic retry, in milliseconds. */
+export const DEFAULT_RETRY_DELAY_MS = 1000
 
-/** Largest positive delay representable by Node.js timers. */
-export const MAX_RETRY_DELAY_MS = 2_147_483_647
+/** Smallest wait accepted for an automatic retry, in milliseconds. */
+export const MIN_RETRY_DELAY_MS = 500
+
+/** Largest wait accepted for an automatic retry, in milliseconds. */
+export const MAX_RETRY_DELAY_MS = 10_000
+
+/** Legacy array field kept for reading older profile configurations. */
+export const LEGACY_RETRY_DELAYS_KEY = 'retryDelaysMs'
+
+/** Plugin page display-refresh setting key; it never participates in counting. */
+export const STATS_REFRESH_KEY = 'statsRefresh'
+
+/** Default display refresh: refresh the shown count as soon as a batch is intercepted. */
+export const DEFAULT_STATS_REFRESH = 'eachBlock'
+
+/** Accepted display refresh modes: on every interception, every five minutes, or manual only. */
+export const STATS_REFRESH_MODES = Object.freeze(['eachBlock', 'every5m', 'off'])
 
 /** Failure payload used for a single blocked batch before the retry hook runs. */
 export const BLOCKED_FAILURE_MESSAGE = 'Tool Call Guard 已拦截畸形的工具调用（工具 id 或 name 为空），'
   + '该批工具调用未写入会话历史；自动恢复未能完成。'
 
-const CONFIG_KEYS = Object.freeze(['maxRetries', 'retryDelaysMs'])
+const CONFIG_KEYS = Object.freeze([
+  'maxRetries',
+  'retryDelayMs',
+  LEGACY_RETRY_DELAYS_KEY,
+  STATS_REFRESH_KEY,
+])
+
+/**
+ * Validate the display-only refresh setting. It is persisted with the row
+ * config and read by the Client; the Host counts interceptions regardless of
+ * this value, so an invalid mode is rejected rather than silently applied.
+ * @param {unknown} value - candidate refresh mode.
+ * @returns {'eachBlock' | 'every5m' | 'off'} the validated mode (default when absent).
+ */
+export function normalizeStatsRefresh(value) {
+  if (value === undefined) return DEFAULT_STATS_REFRESH
+  if (typeof value !== 'string' || !STATS_REFRESH_MODES.includes(value)) {
+    throw new RangeError(
+      `tool-call-guard: statsRefresh must be one of ${STATS_REFRESH_MODES.join(', ')}`,
+    )
+  }
+  return value
+}
+
+/**
+ * Read the first delay of an older `retryDelaysMs` array, safely clipped to
+ * the current single-value range. A missing, empty, or unusable array falls
+ * back to the default so stale row configuration can never break guarding.
+ * @param {unknown} value - legacy array candidate.
+ * @returns {number} an integer delay between MIN_RETRY_DELAY_MS and MAX_RETRY_DELAY_MS.
+ */
+function legacyRetryDelayMs(value) {
+  if (!Array.isArray(value) || value.length === 0) return DEFAULT_RETRY_DELAY_MS
+  const first = value[0]
+  if (typeof first !== 'number' || !Number.isFinite(first)) return DEFAULT_RETRY_DELAY_MS
+  return Math.min(Math.max(Math.round(first), MIN_RETRY_DELAY_MS), MAX_RETRY_DELAY_MS)
+}
 
 /**
  * Whether a tool-call id or name is unusable. Missing, non-string, empty, and
@@ -99,10 +150,13 @@ export function createExhaustedFailure(maxRetries) {
 
 /**
  * Validate and detach plugin configuration. Values are intentionally bounded:
- * at most two retries, a non-empty schedule of one or two positive integer
- * delays, and enough delay entries for the configured retry count.
+ * 0 through 5 retries and one integer delay of 500 through 10000 milliseconds
+ * used for every retry. The new single value wins whenever a number is
+ * supplied; `null` means the field was cleared (an optional schema number
+ * passes null through) and is treated like an absent value, so an older
+ * `retryDelaysMs` array contributes its clipped first value instead.
  * @param {unknown} [raw] - untrusted row config or already schema-resolved config.
- * @returns {{readonly maxRetries: number, readonly retryDelaysMs: readonly number[]}} normalized detached config.
+ * @returns {{readonly maxRetries: number, readonly retryDelayMs: number}} normalized detached config.
  */
 export function normalizeConfig(raw = {}) {
   if (raw === undefined || raw === null) raw = {}
@@ -115,7 +169,7 @@ export function normalizeConfig(raw = {}) {
     }
   }
 
-  const maxRetries = raw.maxRetries ?? DEFAULT_MAX_RETRIES
+  const maxRetries = raw.maxRetries === undefined ? DEFAULT_MAX_RETRIES : raw.maxRetries
   if (
     !Number.isInteger(maxRetries)
     || maxRetries < 0
@@ -126,28 +180,28 @@ export function normalizeConfig(raw = {}) {
     )
   }
 
-  const rawDelays = raw.retryDelaysMs === undefined ? DEFAULT_RETRY_DELAYS_MS : raw.retryDelaysMs
-  if (!Array.isArray(rawDelays) || rawDelays.length < 1 || rawDelays.length > MAX_RETRIES_HARD_LIMIT) {
-    throw new RangeError(
-      `tool-call-guard: retryDelaysMs must be an array containing 1 through ${MAX_RETRIES_HARD_LIMIT} delays`,
-    )
-  }
-  const retryDelaysMs = rawDelays.map((delay, index) => {
-    if (!Number.isInteger(delay) || delay < 1 || delay > MAX_RETRY_DELAY_MS) {
+  let retryDelayMs
+  if (raw.retryDelayMs !== undefined && raw.retryDelayMs !== null) {
+    if (
+      !Number.isInteger(raw.retryDelayMs)
+      || raw.retryDelayMs < MIN_RETRY_DELAY_MS
+      || raw.retryDelayMs > MAX_RETRY_DELAY_MS
+    ) {
       throw new RangeError(
-        `tool-call-guard: retryDelaysMs[${index}] must be a positive integer no greater than ${MAX_RETRY_DELAY_MS}`,
+        `tool-call-guard: retryDelayMs must be an integer from ${MIN_RETRY_DELAY_MS} through ${MAX_RETRY_DELAY_MS}`,
       )
     }
-    return delay
-  })
-  if (retryDelaysMs.length < maxRetries) {
-    throw new RangeError(
-      `tool-call-guard: retryDelaysMs needs at least ${maxRetries} entries when maxRetries is ${maxRetries}`,
-    )
+    retryDelayMs = raw.retryDelayMs
+  } else {
+    retryDelayMs = legacyRetryDelayMs(raw.retryDelaysMs)
   }
+
+  // Display-only setting: schema-resolved rows always carry it, so it is
+  // validated here but kept out of the returned retry policy.
+  normalizeStatsRefresh(raw[STATS_REFRESH_KEY])
 
   return Object.freeze({
     maxRetries,
-    retryDelaysMs: Object.freeze(retryDelaysMs),
+    retryDelayMs,
   })
 }

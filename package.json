@@ -1,6 +1,6 @@
 {
    "name": "@aniu66y/dsh-tool-call-guard",
-   "version": "0.1.3",
+    "version": "0.1.4",
    "description": "Host-only DSH guard that blocks malformed streamed tool calls before session history and recovers with bounded retries.",
    "license": "MIT",
    "keywords": [
@@ -20,6 +20,8 @@
    "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
+    "./typert": "./typert.host.js",
     "./icon": "./icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
@@ -29,6 +31,8 @@
   "icon": "./icon.svg",
   "files": [
     "index.js",
+    "client.js",
+    "typert.host.js",
     "src",
     "cordis.patch.yml",
     "locale/*.json",
@@ -42,7 +46,7 @@
     "dsh": "^0.3.0-rc.2"
   },
   "scripts": {
-    "test": "node --test test/policy.test.mjs test/bundle.test.mjs",
+    "test": "node --test test/policy.test.mjs test/stats.test.mjs test/bundle.test.mjs test/client.test.mjs",
     "test:dsh": "node scripts/run-dsh-tests.mjs",
     "test:all": "npm test && npm run test:dsh"
   },
@@ -53,6 +57,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
     }
   }
 }

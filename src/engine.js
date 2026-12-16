@@ -12,11 +12,33 @@
 
 import {
   EMPTY_TOOL_CALL_CODE,
+  LEGACY_RETRY_DELAYS_KEY,
   createBlockedErrorFinish,
   createExhaustedFailure,
   findMalformedToolCalls,
   normalizeConfig,
 } from './policy.js'
+
+/** A `.volatile()` Config field arrives as a live handle object with `.get()`. */
+function unwrapLiveValue(value) {
+  if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+    try {
+      return value.get()
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
+/** Detach the raw config (plain values or live handles) into plain candidate values. */
+function plainConfig(raw) {
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const plain = {}
+  for (const key of Object.keys(raw)) plain[key] = unwrapLiveValue(raw[key])
+  return plain
+}
 
 function sessionIdOf(agent) {
   const value = agent?.session?.id ?? agent?.id
@@ -34,7 +56,6 @@ function sessionIdOf(agent) {
  * @returns {{dispose: () => void}} test-visible disposer mirroring plugin teardown.
  */
 export function installGuard(ctx, rawConfig, deps) {
-  const config = normalizeConfig(rawConfig)
   const { isAgentLoopRequest, LlmError, BlockAssembler } = deps ?? {}
   if (typeof isAgentLoopRequest !== 'function') throw new TypeError('isAgentLoopRequest dependency is required')
   if (typeof LlmError !== 'function' || typeof LlmError.fromFailure !== 'function') {
@@ -42,7 +63,50 @@ export function installGuard(ctx, rawConfig, deps) {
   }
   if (typeof BlockAssembler !== 'function') throw new TypeError('BlockAssembler dependency is required')
 
-  const logger = deps.logger ?? ctx.logger
+  /**
+   * The row schema has no default for `retryDelayMs`, so a resolved live
+   * handle carries a value only when the single value was actually
+   * configured. Reading the raw row keeps that distinction explicit even if
+   * a schema default is ever reintroduced: an older profile row carrying
+   * only `retryDelaysMs` still governs its wait. When the plugin runtime is
+   * absent (direct embedders), the supplied values stand on their own.
+   */
+  function rawRowConfig() {
+    try {
+      const fiber = ctx?.fiber
+      if (fiber === undefined || fiber === null || fiber.runtime === undefined || fiber.runtime === null) {
+        return undefined
+      }
+      const raw = fiber.config
+      return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  function configCandidate() {
+    const candidate = plainConfig(rawConfig)
+    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return candidate
+    const source = rawRowConfig()
+    if (source === undefined) return candidate
+    if (!Object.hasOwn(source, 'retryDelayMs') || source.retryDelayMs === undefined) {
+      delete candidate.retryDelayMs
+      // The legacy array is schema-declared, so the live handle normally
+      // carries it; read the raw row as well so a legacy-only row still
+      // governs its wait until an explicit retryDelayMs is saved.
+      if (
+        candidate[LEGACY_RETRY_DELAYS_KEY] === undefined
+        && source[LEGACY_RETRY_DELAYS_KEY] !== undefined
+      ) {
+        candidate[LEGACY_RETRY_DELAYS_KEY] = source[LEGACY_RETRY_DELAYS_KEY]
+      }
+    }
+    return candidate
+  }
+
+  // Fail loudly at install on an invalid startup config, exactly as before.
+  let lastGoodConfig = normalizeConfig(configCandidate())
+  const logger = deps?.logger ?? ctx.logger
   const lifetime = new AbortController()
   let disposed = false
 
@@ -77,6 +141,42 @@ export function installGuard(ctx, rawConfig, deps) {
       fn?.(message, ...args)
     } catch {
       // Logging is an observer and must never alter a guard decision.
+    }
+  }
+
+  /**
+   * Volatile settings are live: read them at every decision so a saved change
+   * applies without restarting the plugin. A schema-valid but semantically
+   * invalid edit (for example a retryDelayMs outside 500–10000) keeps the
+   * last valid configuration instead of breaking interception.
+   */
+  function currentConfig() {
+    try {
+      const next = normalizeConfig(configCandidate())
+      lastGoodConfig = next
+      return next
+    } catch (error) {
+      log(
+        'warn',
+        'tool-call-guard: live configuration is invalid; keeping the last valid configuration (%s)',
+        error instanceof Error ? error.message : String(error),
+      )
+      return lastGoodConfig
+    }
+  }
+
+  const stats = deps?.stats
+  function recordBlocked() {
+    if (stats === undefined || stats === null || typeof stats.increment !== 'function') return
+    try {
+      const pending = stats.increment()
+      if (pending !== null && typeof pending === 'object' && typeof pending.then === 'function') {
+        pending.catch((error) => {
+          log('warn', 'tool-call-guard: could not update the block count (%s)', error instanceof Error ? error.message : String(error))
+        })
+      }
+    } catch (error) {
+      log('warn', 'tool-call-guard: could not update the block count (%s)', error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -201,10 +301,15 @@ export function installGuard(ctx, rawConfig, deps) {
         state?.retriesUsed ?? 0,
         summary,
       )
+      // Every actually intercepted malformed batch counts once, including a
+      // batch intercepted again after a retry. Successes and ordinary provider
+      // errors never reach this branch.
+      recordBlocked()
 
       // Only the attempt after the entire retry budget was scheduled escalates
       // here. Throwing from the stream bypasses agent/request-error, so neither
       // this plugin nor an unbounded built-in always policy can retry the step.
+      const config = currentConfig()
       if (state !== undefined && state.retriesUsed >= config.maxRetries) {
         clearState(state)
         const failure = createExhaustedFailure(config.maxRetries)
@@ -235,6 +340,7 @@ export function installGuard(ctx, rawConfig, deps) {
     const failure = payload?.failure
     if (failure?.code !== EMPTY_TOOL_CALL_CODE) return next()
 
+    const config = currentConfig()
     const agent = payload?.agent
     const sessionId = sessionIdOf(agent)
     const signal = payload?.signal
@@ -277,7 +383,7 @@ export function installGuard(ctx, rawConfig, deps) {
     }
 
     const retryNumber = state.retriesUsed + 1
-    const delayMs = config.retryDelaysMs[state.retriesUsed]
+    const delayMs = config.retryDelayMs
     state.retriesUsed = retryNumber
     log(
       'warn',
