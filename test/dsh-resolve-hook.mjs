@@ -21,7 +21,9 @@ function pickExport(value) {
     return undefined
   }
   if (value !== null && typeof value === 'object') {
-    for (const key of ['import', 'default', 'node', 'require']) {
+    // Match Node's condition order: a package's "node" condition must win over
+    // its browser "default" entry when tests load a client subpath in-process.
+    for (const key of ['node', 'import', 'default', 'require']) {
       if (key in value) {
         const picked = pickExport(value[key])
         if (picked !== undefined) return picked

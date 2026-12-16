@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import TYPERT from '../typert.host.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const PACKAGE = '@aniu66y/dsh-tool-call-guard'
@@ -729,7 +730,7 @@ test('a non-writable row shows the unwritable hint and disables editing', async 
 })
 
 test('the count card offers the three refresh modes with eachBlock as the default', async () => {
-  const { harness } = await mountPanel()
+  const { harness, records } = await mountPanel()
   const modeSelect = findElement(harness.tree, isModeSelect)
   assert.ok(modeSelect, 'the refresh-mode select must be rendered')
   const options = (modeSelect.children ?? []).flat()
@@ -738,11 +739,23 @@ test('the count card offers the three refresh modes with eachBlock as the defaul
     ['eachBlock', 'every5m', 'off'],
     'exactly the three documented refresh modes are offered',
   )
-  assert.deepEqual(options[0].children, ['每次拦截即刷新（默认）'])
+  assert.deepEqual(options[0].children, ['每次拦截即刷新'])
   assert.deepEqual(options[2].children, ['关闭自动刷新'])
+  assert.equal(records.locales[0].dicts.en.refresh_opt_eachBlock, 'Every block', 'English option matches without a default suffix')
+  assert.equal(records.locales[0].dicts.zh.refresh_opt_eachBlock, '每次拦截即刷新')
   assert.equal(modeSelect.props.value, 'eachBlock', 'every-actual-block refresh is the default')
   assert.equal(textsOf(harness.tree).some((text) => text.includes('每 5 分钟')), true, 'the hint explains the timed option')
   assert.equal(textsOf(harness.tree).some((text) => text.includes('后台计数照常进行')), true, 'the hint explains that counting continues when off')
+})
+
+test('the refresh-mode select is 1.5x wider than other inputs and stays responsive', async () => {
+  const { harness } = await mountPanel()
+  const modeSelect = findElement(harness.tree, isModeSelect)
+  assert.equal(modeSelect.props.className, 'tcg-input tcg-mode-select', 'the mode select carries the wider-width class')
+  assert.equal(findElement(harness.tree, isSelect).props.className, 'tcg-input', 'the retry count select keeps the base width')
+  assert.equal(findElement(harness.tree, isDelayInput).props.className, 'tcg-input', 'the delay input keeps the base width')
+  const source = await readFile(path.join(root, 'client.js'), 'utf8')
+  assert.equal(source.includes('.tcg-mode-select{width:225px;max-width:100%;}'), true, 'the mode select is 225px (1.5x of 150px) capped by its container')
 })
 
 test('the refresh mode follows a valid snapshot value and falls back to local storage otherwise', async () => {
@@ -841,6 +854,36 @@ test('eachBlock mode reads once, holds exactly one watch stream, and applies eve
   await harness.disposeEffects()
   await harness.settle()
   assert.equal(handle.returnCalled, true, 'leaving eachBlock mode (or unmounting) disposes the Host stream')
+})
+
+test('the descriptors mounted by the real client match the Host typert contract for stats and watch', async () => {
+  const { remote, events } = makeRemote()
+  await mountPanel({
+    remote,
+    runEffects: true,
+    formSnapshot: { status: 'ready', value: { maxRetries: 2, statsRefresh: 'off' }, writable: true },
+  })
+  const descriptors = events.mounts[0]?.descriptors ?? []
+  assert.equal(descriptors.length, 2)
+  for (const descriptor of descriptors) {
+    const host = TYPERT.invocations.find((invocation) => invocation.namespace === descriptor.namespace && invocation.method === descriptor.method)
+    assert.ok(host, `Host manifest must declare ${descriptor.namespace}/${descriptor.method}`)
+    assert.equal(descriptor.id, host.id)
+    assert.equal(descriptor.service, host.service)
+    assert.equal(descriptor.namespace, host.namespace)
+    assert.equal(descriptor.method, host.method)
+    assert.equal(JSON.stringify(descriptor.invocation), JSON.stringify(host.invocation))
+    assert.equal(descriptor.mode, host.mode)
+    assert.equal(JSON.stringify(descriptor.cancellation), JSON.stringify(host.cancellation))
+    assert.equal(descriptor.parameters.length, host.parameters.length)
+    for (let index = 0; index < host.parameters.length; index += 1) {
+      assert.equal(descriptor.parameters[index].name, host.parameters[index].name)
+      assert.equal(descriptor.parameters[index].wire, host.parameters[index].wire)
+      assert.equal(descriptor.parameters[index].source, host.parameters[index].source)
+      assert.equal(descriptor.parameters[index].codec.mode, host.parameters[index].codec.mode)
+      assert.equal(descriptor.parameters[index].codec.typeSymbol, host.parameters[index].codec.typeSymbol)
+    }
+  }
 })
 
 test('a stale stats response can never overwrite a newer watch value', async () => {
@@ -977,10 +1020,14 @@ test('a broken watch stream retries twice with reconnect reads, then stops with 
   await harness.settle()
   assert.equal(events.watchCalls, 3, 'the loop stays stopped after giving up')
   assert.equal(reads >= 2, true, 'each reconnect re-reads the snapshot')
+  const watchErrorText = textsOf(harness.tree).find((text) => text.includes('实时刷新已断开且重连失败'))
+  assert.ok(watchErrorText, 'the give-up note is visible')
+  assert.equal(watchErrorText.includes('carrier down'), true, 'the underlying stream failure stays visible')
+  assert.equal(textsOf(harness.tree).some((text) => text.includes('计数仍在后台累计')), false, 'a dead Remote path must not claim counting still works')
   assert.equal(
-    textsOf(harness.tree).some((text) => text.includes('实时刷新已断开且重连失败；计数仍在后台累计，可手动刷新。')),
+    textsOf(harness.tree).some((text) => text.includes('重启 DSH')),
     true,
-    'the give-up note is visible',
+    'the note points to a DSH restart after an update',
   )
   assert.equal(countValue(harness.tree) !== null, true, 'the last known count stays displayed')
 })
@@ -997,6 +1044,7 @@ test('after the watch stream gives up, manual refresh still updates the count', 
   const { harness } = await mountPanel({ remote, runEffects: true })
   await harness.settle()
   const before = countValue(harness.tree)
+  assert.equal(textsOf(harness.tree).some((text) => text.includes('carrier down')), true, 'the watch failure is visible before the manual read')
 
   const refresh = findElement(harness.tree, isRefreshButton)
   assert.equal(refresh.props.disabled, false, 'the manual button stays enabled after the watch failed')
@@ -1007,4 +1055,26 @@ test('after the watch stream gives up, manual refresh still updates the count', 
   const after = countValue(harness.tree)
   assert.notEqual(after, before, 'the manual read updates the displayed count')
   assert.equal(after !== null, true, 'the count stays a readable value')
+  assert.equal(
+    textsOf(harness.tree).some((text) => text.includes('实时刷新已断开且重连失败（carrier down）')),
+    true,
+    'a successful manual read must not hide that the live channel is still down',
+  )
+})
+
+test('an HTTP 404 stats failure keeps the raw remote error and adds the restart hint', async () => {
+  const { remote } = makeRemote({
+    statsImpl: () => Promise.resolve({ ok: false, error: { code: 'gateway/internal', message: 'client api: toolCallGuard/stats failed: transport failure for /api/toolCallGuard/stats: HTTP 404' } }),
+  })
+  const { harness } = await mountPanel({
+    remote,
+    runEffects: true,
+    formSnapshot: { status: 'ready', value: { maxRetries: 2, statsRefresh: 'off' }, writable: true },
+  })
+  await harness.settle()
+  const texts = textsOf(harness.tree)
+  assert.equal(texts.some((text) => text.includes('HTTP 404') && text.includes('/api/toolCallGuard/stats')), true, 'the raw transport error stays visible')
+  assert.equal(texts.some((text) => text.includes('计数仍在后台累计')), false, 'a missing endpoint must not be described as still counting')
+  assert.equal(texts.some((text) => text.includes('重启 DSH')), true, 'the restart hint is shown for an unregistered endpoint')
+  assert.equal(countValue(harness.tree), null, 'no count is invented from a failed read')
 })

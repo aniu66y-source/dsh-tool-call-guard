@@ -50,6 +50,23 @@ window.__ModuleLoader__.load({
       return error instanceof Error ? error.message : String(error)
     }
 
+    // Remote failures are shown verbatim; keep their stable code visible too,
+    // because the user-facing hint and troubleshooting both key on it.
+    function describeFailure(error) {
+      if (error !== null && typeof error === 'object' && typeof error.message === 'string') {
+        const code = typeof error.code === 'string' ? error.code : undefined
+        return code && !error.message.includes(code) ? `${error.message} [${code}]` : error.message
+      }
+      return String(error)
+    }
+
+    // An unmounted / unregistered Host Remote endpoint (for example after a
+    // plugin update on a Host that has not restarted yet). Matched on the raw
+    // failure details, never by replacing them.
+    function looksLikeUnregisteredEndpoint(detail) {
+      return typeof detail === 'string' && /(?:HTTP 404|gateway\/(?:invocation|definition)-unavailable|tool-call-guard\/endpoint-missing|endpoint is not mounted|no active Remote method exports)/i.test(detail)
+    }
+
     // ---- Remote plumbing (client half of the two-sided typert contract) ----
 
     function endpointArgsCodec() {
@@ -124,10 +141,11 @@ window.__ModuleLoader__.load({
       count_loading: '读取中…',
       count_unavailable: '暂无法读取',
       count_error: '读取失败：{error}',
+      error_restart_hint: '若刚刚更新了插件，请完全退出并重启 DSH 后再打开本页；新增的 Host / Remote 端点只在重启后加载。',
       refresh: '刷新',
       refresh_mode_label: '计数刷新',
       refresh_mode_hint: '控制「共计拦截次数」如何自动更新：默认每次实际拦截立即刷新；也可改为每 5 分钟定时刷新或关闭自动刷新。任何模式下都可点「刷新」立即重读；关闭自动刷新只影响显示，后台计数照常进行。',
-      refresh_opt_eachBlock: '每次拦截即刷新（默认）',
+      refresh_opt_eachBlock: '每次拦截即刷新',
       refresh_opt_every5m: '每 5 分钟定时刷新',
       refresh_opt_off: '关闭自动刷新',
       refresh_mode_local: '此选择已保存在本浏览器（写入插件配置未成功，换浏览器后需重新选择）。',
@@ -152,7 +170,8 @@ window.__ModuleLoader__.load({
       unwritable: 'Host 当前不接受该行的写入。',
       error_remote_unavailable: '本部署没有可用的 Remote 服务',
       error_endpoint_missing: '统计端点未挂载',
-      error_watch_unavailable: '实时刷新已断开且重连失败；计数仍在后台累计，可手动刷新。',
+      error_watch_unavailable: '实时刷新已断开且重连失败（{error}）。可点「刷新」手动读取；若刚更新插件，请重启 DSH 后重新打开本页。',
+      error_watch_closed: '推送流意外结束',
     }
     const DICT_EN = {
       stats_title: 'Block statistics',
@@ -162,10 +181,11 @@ window.__ModuleLoader__.load({
       count_loading: 'Loading…',
       count_unavailable: 'Unavailable',
       count_error: 'Failed to read: {error}',
+      error_restart_hint: 'If you just updated the plugin, fully quit and restart DSH, then reopen this page; new Host/Remote endpoints load only after a restart.',
       refresh: 'Refresh',
       refresh_mode_label: 'Count refresh',
       refresh_mode_hint: 'How the total updates automatically: immediately on every actual interception (default), every 5 minutes, or never. Manual refresh always works in every mode, and turning auto-refresh off only affects the display — blocking keeps counting in the background.',
-      refresh_opt_eachBlock: 'Every block (default)',
+      refresh_opt_eachBlock: 'Every block',
       refresh_opt_every5m: 'Every 5 minutes',
       refresh_opt_off: 'Off (manual refresh only)',
       refresh_mode_local: 'Saved in this browser only; writing the plugin configuration failed, so other browsers need to choose again.',
@@ -190,7 +210,8 @@ window.__ModuleLoader__.load({
       unwritable: 'The Host is not accepting writes for this row.',
       error_remote_unavailable: 'the Remote service is not available in this deployment',
       error_endpoint_missing: 'the stats endpoint is not mounted',
-      error_watch_unavailable: 'Live updates disconnected and reconnecting failed; blocking keeps counting in the background. Use manual refresh.',
+      error_watch_unavailable: 'Live updates disconnected and reconnecting failed ({error}). Use Refresh to read manually; if you just updated the plugin, restart DSH and reopen this page.',
+      error_watch_closed: 'the update stream ended unexpectedly',
     }
 
     // ---- one stylesheet for the section; unmounting removes it with the component ----
@@ -216,6 +237,7 @@ window.__ModuleLoader__.load({
 .tcg-input{box-sizing:border-box;width:150px;height:34px;padding:0 12px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.5;}
 .tcg-input:disabled{color:var(--dsw-alias-label-tertiary);cursor:default;}
 .tcg-input:focus-visible{outline:none;border-color:var(--dsw-alias-state-business-primary,var(--dsw-alias-brand-primary));}
+.tcg-mode-select{width:225px;max-width:100%;}
 .tcg-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;}
 .tcg-save{appearance:none;border:1px solid transparent;border-radius:var(--dsw-radius-md);padding:5px 14px;font:inherit;font-size:13px;line-height:1.5;cursor:pointer;background:var(--dsw-alias-label-primary);color:var(--dsw-alias-bg-layer-3);}
 .tcg-save:disabled{opacity:.4;cursor:default;}
@@ -308,7 +330,7 @@ window.__ModuleLoader__.load({
         const formSubscribe = form === undefined ? ABSENT_FORM_SUBSCRIBE : (listener) => form.subscribe(listener)
         const formSnapshot = form === undefined ? () => ABSENT_FORM_SNAPSHOT : () => form.getSnapshot()
 
-        let statsSnapshot = { state: 'idle', total: null, error: null, at: null }
+        let statsSnapshot = { state: 'idle', total: null, error: null, at: null, watchError: null }
         const statsListeners = new Set()
         const stats = {
           get: () => statsSnapshot,
@@ -330,6 +352,17 @@ window.__ModuleLoader__.load({
         let statsRequestSeq = 0
 
         let mounting = null
+        function endpointMissingError() {
+          const error = new Error(t('error_endpoint_missing'))
+          error.code = 'tool-call-guard/endpoint-missing'
+          return error
+        }
+
+        function setWatchError(watchError) {
+          if (statsSnapshot.watchError === watchError) return
+          stats.set({ ...statsSnapshot, watchError })
+        }
+
         async function mountRemote() {
           const remote = ctx.get('remote')
           if (!remote || typeof remote.$mount !== 'function') {
@@ -354,7 +387,7 @@ window.__ModuleLoader__.load({
           await mountRemote()
           const ns = remoteNamespace()
           if (!ns || typeof ns.stats !== 'function') {
-            throw new Error(t('error_endpoint_missing'))
+            throw endpointMissingError()
           }
           const out = unwrapRemoteResult(await ns.stats({}))
           const total = out && Number.isFinite(out.totalBlocked) ? out.totalBlocked : undefined
@@ -367,14 +400,14 @@ window.__ModuleLoader__.load({
           const requestSeq = ++statsRequestSeq
           const clockAtStart = updateClock
           const previous = statsSnapshot
-          stats.set({ state: 'loading', total: previous.total, error: null, at: previous.at })
+          stats.set({ state: 'loading', total: previous.total, error: null, at: previous.at, watchError: previous.watchError })
           try {
             const total = await callStats()
             if (requestSeq !== statsRequestSeq || clockAtStart !== updateClock) return // a newer update already won
-            stats.set({ state: 'ready', total, error: null, at: new Date().toLocaleTimeString() })
+            stats.set({ state: 'ready', total, error: null, at: new Date().toLocaleTimeString(), watchError: statsSnapshot.watchError })
           } catch (error) {
             if (requestSeq !== statsRequestSeq || clockAtStart !== updateClock) return
-            stats.set({ state: 'error', total: previous.total, error: describe(error), at: previous.at })
+            stats.set({ state: 'error', total: previous.total, error: describeFailure(error), at: previous.at, watchError: statsSnapshot.watchError })
           }
         }
 
@@ -387,15 +420,16 @@ window.__ModuleLoader__.load({
           const value = unwrapRemoteResult(raw)
           const total = value && Number.isFinite(value.totalBlocked) ? value.totalBlocked : undefined
           if (total === undefined || !Number.isSafeInteger(total) || total < 0) return // tolerate a malformed event
-          if (statsSnapshot.state === 'ready' && statsSnapshot.total === total) return
+          if (statsSnapshot.state === 'ready' && statsSnapshot.total === total && statsSnapshot.watchError === null) return
           updateClock += 1
-          stats.set({ state: 'ready', total, error: null, at: new Date().toLocaleTimeString() })
+          stats.set({ state: 'ready', total, error: null, at: new Date().toLocaleTimeString(), watchError: null })
         }
 
-        function noteWatchUnavailable() {
-          updateClock += 1
-          const previous = statsSnapshot
-          stats.set({ state: 'error', total: previous.total, error: t('error_watch_unavailable'), at: previous.at })
+        // A dead watch feed is separate from the unary read: a successful manual
+        // refresh must not hide that live updates are still unavailable, and the
+        // raw stream failure stays visible for diagnosis.
+        function noteWatchUnavailable(detail) {
+          setWatchError(detail)
         }
 
         async function discardIterator(iterator) {
@@ -419,17 +453,19 @@ window.__ModuleLoader__.load({
           const stopPromise = new Promise((resolve) => { requestStop = resolve })
           watch.stop = requestStop
           let retry = 0
+          let lastFailure = null
           try {
             while (true) {
               if (watch.users === 0) break
               const wasRetry = retry > 0
+              lastFailure = null
               try {
                 await mountRemote()
                 const ns = remoteNamespace()
-                if (!ns || typeof ns.watch !== 'function') throw new Error(t('error_endpoint_missing'))
+                if (!ns || typeof ns.watch !== 'function') throw endpointMissingError()
                 const handle = await ns.watch({})
                 const iterator = handle?.[Symbol.asyncIterator]?.()
-                if (!iterator) throw new Error(t('error_endpoint_missing'))
+                if (!iterator) throw endpointMissingError()
                 if (wasRetry) void refreshStats() // re-read the snapshot after a reconnect
                 let sawItem = false
                 let stopped = false
@@ -447,24 +483,27 @@ window.__ModuleLoader__.load({
                     sawItem = true
                     retry = 0 // the retry budget only resets once the stream really delivers
                   }
+                  lastFailure = null
                   applyWatchItem(outcome.result.value)
                 }
                 await discardIterator(iterator)
                 if (stopped || watch.users === 0) break
                 // The stream closed while live updates are still wanted.
+                lastFailure ??= t('error_watch_closed')
                 retry += 1
                 if (retry > WATCH_RETRY_LIMIT) {
                   watch.failed = true
-                  noteWatchUnavailable()
+                  noteWatchUnavailable(lastFailure)
                   break
                 }
                 await Promise.race([sleep(WATCH_RETRY_BACKOFF_MS * retry), stopPromise])
               } catch (error) {
                 if (watch.users === 0) break
+                lastFailure = describeFailure(error)
                 retry += 1
                 if (retry > WATCH_RETRY_LIMIT) {
                   watch.failed = true
-                  noteWatchUnavailable()
+                  noteWatchUnavailable(lastFailure)
                   break
                 }
                 await Promise.race([sleep(WATCH_RETRY_BACKOFF_MS * retry), stopPromise])
@@ -494,13 +533,17 @@ window.__ModuleLoader__.load({
         function acquireWatch() {
           watch.users += 1
           watch.failed = false
+          setWatchError(null)
           ensureWatchLoop()
           let released = false
           return () => {
             if (released) return
             released = true
             watch.users -= 1
-            if (watch.users === 0 && watch.stop) watch.stop()
+            if (watch.users === 0) {
+              if (watch.stop) watch.stop()
+              setWatchError(null)
+            }
           }
         }
 
@@ -678,7 +721,7 @@ window.__ModuleLoader__.load({
             h('label', { className: 'tcg-label', htmlFor: 'tcg-refresh-mode' }, translate('refresh_mode_label')),
             h('select', {
               id: 'tcg-refresh-mode',
-              className: 'tcg-input',
+              className: 'tcg-input tcg-mode-select',
               value: refreshMode,
               onChange: (event) => onRefreshModeChange(normalizeRefreshMode(event.target.value)),
             },
@@ -703,6 +746,12 @@ window.__ModuleLoader__.load({
               refreshModeField,
               statsSnap.error !== null
                 ? h('p', { className: 'tcg-error' }, translate('count_error', { error: statsSnap.error }))
+                : null,
+              statsSnap.watchError !== null
+                ? h('p', { className: 'tcg-error' }, translate('error_watch_unavailable', { error: statsSnap.watchError }))
+                : null,
+              looksLikeUnregisteredEndpoint(statsSnap.error) || looksLikeUnregisteredEndpoint(statsSnap.watchError)
+                ? h('p', { className: 'tcg-note' }, translate('error_restart_hint'))
                 : null))
 
           // ---- settings card ----

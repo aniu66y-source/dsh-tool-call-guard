@@ -20,6 +20,11 @@ import { validateTypertManifest } from '@deepseek-ai/dsh-typert-loader'
 import { typertEndpoint } from '@deepseek-ai/dsh-typert-registry'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import TypertGateway from '@deepseek-ai/dsh-api-gateway'
+import * as HostConnection from '@deepseek-ai/dsh-client-connection'
+import { installConnection } from '@deepseek-ai/dsh-client-connection/client'
+import WebServer from '@deepseek-ai/dsh-host-webserver'
+import * as ClientTypertRegistry from '@deepseek-ai/dsh-typert-registry/client'
+import * as ClientGateway from '@deepseek-ai/dsh-api-gateway/client'
 
 const EMPTY = 'EMPTY_TOOL_CALL'
 
@@ -76,6 +81,134 @@ async function disposeContext(ctx, fiber) {
     await fiber?.dispose?.()
   } finally {
     await ctx.fiber.dispose()
+  }
+}
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms)
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value) },
+      (error) => { clearTimeout(timer); reject(error) },
+    )
+  })
+}
+
+/** The browser client's descriptors, kept here so the transport test can mount them through the real DSH Client gateway. */
+function guardRemoteDescriptors(pkg) {
+  const argsCodec = {
+    mode: 'strict',
+    typeSymbol: pkg + '/typert#EndpointArgs',
+    create: () => ({
+      parse(value) {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('endpoint args must be a plain object')
+        return value
+      },
+    }),
+  }
+  return [
+    {
+      id: pkg + '#toolCallGuard/stats',
+      service: 'toolCallGuard',
+      namespace: 'toolCallGuard',
+      method: 'stats',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'args', wire: 'args', source: 'json', codec: argsCodec }],
+      result: { mode: 'src-json' },
+    },
+    {
+      id: pkg + '#toolCallGuard/watch',
+      service: 'toolCallGuard',
+      namespace: 'toolCallGuard',
+      method: 'watch',
+      mode: 'stream',
+      invocation: { kind: 'direct' },
+      cancellation: { parameter: 'signal' },
+      parameters: [{ name: 'args', wire: 'args', source: 'json', codec: argsCodec }],
+      result: { mode: 'src-json' },
+    },
+  ]
+}
+
+/**
+ * Loopback fixture for the real Client HTTP RPC and WebSocket mux carriers:
+ * a Host WebServer + Connection + Gateway and a separate Client Cordis tree.
+ * No real profile, cookie, or port is used; the fake authentication provider
+ * only accepts this fixture's explicit guard-test marker.
+ */
+async function mountRealtimeGuardFixture({ registerTypert = true } = {}) {
+  const ctx = new Context()
+  const clientCtx = new Context()
+  let guardFiber
+  try {
+    await ctx.plugin(TypertRegistry)
+    if (registerTypert) ctx.typert.register(TYPERT)
+    ctx.provide('remoteAccess', { decide: () => ({ kind: 'allow' }) })
+    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    await ctx.plugin(HostConnection, {})
+    await ctx.plugin(TypertGateway)
+    guardFiber = ctx.plugin(Guard, { maxRetries: 0, retryDelayMs: 500 })
+    await guardFiber
+
+    const peer = ctx.get('connection').browserPeer
+    ctx.get('connection.authentication').register({
+      authenticate(req) {
+        const headers = req.headers
+        let cookie = ''
+        if (headers instanceof Headers) cookie = headers.get('cookie') ?? ''
+        else {
+          const value = headers.cookie
+          cookie = Array.isArray(value) ? value.join('; ') : value ?? ''
+        }
+        if (cookie.includes('guard-test=ok') || String(req.url ?? '').includes('guard-test=ok')) return peer
+        return undefined
+      },
+    })
+    const origin = ctx.get('webServer').getOrigin()
+
+    await clientCtx.plugin(ClientTypertRegistry)
+    installConnection(clientCtx, {
+      interactions: 'none',
+      location: { hostname: '127.0.0.1' },
+      transport: {
+        streamBaseUrl: origin,
+        fetch: (input, init) => {
+          const url = new URL(input, origin)
+          const headers = new Headers(init?.headers)
+          headers.set('cookie', 'guard-test=ok')
+          return fetch(url, { ...init, headers })
+        },
+        createWebSocket: (url) => {
+          const target = new URL(url)
+          target.searchParams.set('guard-test', 'ok')
+          return new WebSocket(target.href)
+        },
+      },
+    })
+    await clientCtx.plugin(ClientGateway)
+    const remote = clientCtx.get('remote')
+    await remote.$mount({ package: TYPERT.package, descriptors: guardRemoteDescriptors(TYPERT.package) })
+    const ns = clientCtx.get('remote.toolCallGuard')
+    assert.equal(typeof ns?.stats, 'function', 'the real Client gateway must install the stats namespace method')
+    assert.equal(typeof ns?.watch, 'function', 'the real Client gateway must install the watch stream method')
+    return { ctx, clientCtx, guardFiber, ns, origin }
+  } catch (error) {
+    try { await clientCtx.fiber.dispose() } catch {}
+    try { await guardFiber?.dispose() } catch {}
+    try { await ctx.fiber.dispose() } catch {}
+    throw error
+  }
+}
+
+async function disposeRealtimeGuardFixture(fixture) {
+  try {
+    await fixture.clientCtx.fiber.dispose()
+  } finally {
+    try {
+      await fixture.guardFiber?.dispose()
+    } finally {
+      await fixture.ctx.fiber.dispose()
+    }
   }
 }
 
@@ -555,6 +688,65 @@ test('the watch stream Remote pushes an opening snapshot and one snapshot per ac
       // Context disposal below also releases root-owned registrations.
     }
     await ctx.fiber.dispose()
+  }
+})
+
+test('real DSH Client RPC and mux WebSocket reach the registered guard over loopback HTTP', async () => {
+  const fixture = await mountRealtimeGuardFixture()
+  try {
+    const baseline = readStoredCount()
+    const read = await fixture.ns.stats({})
+    assert.deepEqual(read, { ok: true, value: { totalBlocked: baseline } }, 'unary stats travels as a real HTTP POST and returns the persisted count')
+
+    const handle = await fixture.ns.watch({})
+    const iterator = handle[Symbol.asyncIterator]()
+    try {
+      const opening = await withTimeout(iterator.next(), 5000, 'watch opening item')
+      assert.deepEqual(opening.value, { totalBlocked: baseline }, 'the opening snapshot arrives over the real mux WebSocket')
+
+      const intercepted = await runLoop(fixture.ctx, {
+        agent: makeAgent('s-real-http-watch'),
+        signal: new AbortController().signal,
+        attempts: () => malformedOne(),
+      })
+      assert.equal(intercepted.error?.code, EMPTY)
+      const pushed = await withTimeout(iterator.next(), 5000, 'watch interception item')
+      assert.deepEqual(pushed.value, { totalBlocked: baseline + 1 }, 'one interception pushes exactly one updated snapshot')
+
+      assert.deepEqual(await fixture.ns.stats({}), { ok: true, value: { totalBlocked: baseline + 1 } }, 'the HTTP read observes the pushed count')
+    } finally {
+      await iterator.return?.()
+    }
+  } finally {
+    await disposeRealtimeGuardFixture(fixture)
+  }
+})
+
+test('an unregistered Host Typert manifest reproduces the real HTTP 404 and stream invocation-unavailable failures', async () => {
+  const fixture = await mountRealtimeGuardFixture({ registerTypert: false })
+  try {
+    const read = await fixture.ns.stats({})
+    assert.equal(read.ok, false, 'the unary path returns a failed RemoteResult')
+    assert.equal(read.error.code, 'gateway/internal')
+    assert.match(read.error.message, /client api: toolCallGuard\/stats failed: transport failure for \/api\/toolCallGuard\/stats: HTTP 404/)
+
+    const handle = await fixture.ns.watch({})
+    const iterator = handle[Symbol.asyncIterator]()
+    try {
+      await assert.rejects(
+        withTimeout(iterator.next(), 5000, 'stale watch open'),
+        (error) => {
+          assert.equal(error?.code, 'gateway/invocation-unavailable')
+          assert.match(error.message, /toolCallGuard\/watch: no active Remote method exports this endpoint/)
+          return true
+        },
+        'the stream path reports the unregistered endpoint instead of ending quietly',
+      )
+    } finally {
+      await iterator.return?.()
+    }
+  } finally {
+    await disposeRealtimeGuardFixture(fixture)
   }
 })
 
