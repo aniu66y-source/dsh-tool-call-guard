@@ -57,9 +57,10 @@ Agent 帮你干活时靠「工具调用」完成任务（比如读写文件、�
   - **每 5 分钟定时刷新**：每 5 分钟读取一次最新计数。
   - **关闭自动刷新**：页面不再自动更新，需要时点 **刷新** 立即重读。
 - 所有模式下点 **刷新** 都会立即重新读取；首次打开详情页总会先读取一次。关闭自动刷新只影响显示，后台拦截计数照常进行，重新打开自动刷新或手动刷新即可看到累计值。
-- 计数刷新的选择优先写入插件配置（与重试设置一样即时保存）；若 Host 暂不接受写入（例如旧版本插件尚未重载），则保存在当前浏览器本地，并显示相应提示。
+- 计数刷新的选择优先写入插件配置（与重试设置一样即时保存）；若 Host 暂不接受写入（例如旧版本插件尚未重载），则尽量保存在当前浏览器本地并显示相应提示（换浏览器需重新选择）；若浏览器存储也不可用，页面明确提示该选择可能在刷新后丢失，不会假装已经保存。
 - 若页面提示读取失败（例如 `HTTP 404`）或实时刷新断开：原始错误会保留显示，并提示重启 DSH。这通常表示 Host 尚未加载对应的 Remote 端点；从 0.1.3 及更早版本升级到 0.1.4 时新增了 Host `./typert` 声明，DSH 的 Typert loader 按进程缓存包判定与 manifest，仅重载插件或在插件页重新启用不会重新探测，必须完全退出并重启 DSH。重启前页面不会声称计数仍在后台累计。
 - 数值保存在本机，重启 DSH 后保留。
+- **跨进程限制**：计数的串行化与原子写入只保证**同一个 DSH 进程内**不丢、不回退（`src/stats.js` 的队列是进程内结构，写入用原子替换）。若同时运行多个 DSH 进程并指向同一个计数文件，各进程持有各自的内存计数，可能互相覆盖导致少计；页面显示的是当前进程读到的值。请以单个 DSH 进程为准，不要把该计数当作跨进程精确统计。
 
 **重试设置**
 
@@ -71,6 +72,7 @@ Agent 帮你干活时靠「工具调用」完成任务（比如读写文件、�
 
 - 重试次数为 0 时无需填写延迟。
 - 点 **保存** 后立即生效，无需重启（由 DSH 的 volatile 配置机制原地更新；若 profile 未启用 HMR，直接改 profile patch 后仍需按 DSH 提示重启）；点 **重置** 放弃未保存的修改。
+- 若 Host 拒绝写入或保存过程报错，页面会显示原始错误并**保留你已填写的偏好**（未保存的编辑不会被清空），修正后可再次点 **保存**；这些编辑在离开页面前只存在于当前页面。
 - 延迟是单值，与重试次数无关。运行期间若传入的配置超出范围（例如 DSH 运行时直接改了 profile patch），插件会沿用上一次有效配置并记录警告；但启动时配置文件里就带着越界值，插件会安装失败并明确报错。
 
 ## 配置（可选）
@@ -96,3 +98,24 @@ Agent 帮你干活时靠「工具调用」完成任务（比如读写文件、�
 ### 旧配置（`retryDelaysMs` 数组）的兼容
 
 旧版本使用数组字段 `retryDelaysMs`（1–2 个元素，按次使用）。它仍可加载并生效：引擎读取旧数组时取第一个值，四舍五入后收敛到 500–10000 毫秒；当配置里同时写有新字段 `retryDelayMs` 时，以新字段为准。插件页保存时写入的是单值 `retryDelayMs`，保存一次即完成迁移。插件页对「只写了旧数组」的历史配置会直接显示按旧数组首个值收敛后的实际延迟（与 Host 引擎一致），页面显示与实际运行值保持一致。
+
+## 测试与验收对照
+
+本项目把「普通 Node.js 上就能跑的单元测试」与「必须依赖本机 DSH 运行时的集成测试」分开，避免把只能在 DSH 里跑的用例误入 CI：
+
+| 命令 | 覆盖内容 | 运行环境 | 是否进 CI |
+| --- | --- | --- | --- |
+| `npm test` | `test/policy.test.mjs`、`test/stats.test.mjs`、`test/engine.test.mjs`、`test/bundle.test.mjs`、`test/client.test.mjs` | 普通 Node.js 24，无需 DSH | 是 |
+| `npm run test:dsh` | `test/integration.test.mjs`：真实 Agent loop 的拦截/重试/兜底、设置表单、Typert 注册与统计端点、临时本机回环 HTTP/WebSocket | 已安装的 Desktop DSH（当前开发环境为 `0.3.0-rc.4`），需 `DSH_NODE_EXECUTABLE` 与 `DSH_INSTALL_DIR` | 否 |
+| `npm run test:all` | 上述两者依次执行 | 本地 DSH 环境 | 否（本地验收用） |
+
+- CI（`.github/workflows/ci.yml`）在每次推送/PR 到 `main` 时运行 `npm test` 与 `npm pack --dry-run`；不运行 `npm run test:dsh`，因为 GitHub Actions 没有本机 DSH 运行时。`npm test` 用明确的文件列表，不会误加载 `test/integration.test.mjs`。
+- `npm run test:dsh` 通过 `scripts/run-dsh-tests.mjs` 在真实 DSH Electron 运行时下执行集成测试；未设置 `DSH_NODE_EXECUTABLE` / `DSH_INSTALL_DIR` 时以退出码 2 明确失败，不会静默跳过。真实 loop 测试维护在 `test/integration.test.mjs`，不进 `npm test`。
+- 验收以实际执行结果为准：单元测试、DSH 集成测试与打包内容检查分别对照上表，任一项失败都不算通过。
+
+## npm 发布
+
+- 发布由标签触发：只有匹配 `v*` 的 Git 标签会运行 `.github/workflows/publish.yml`；日常推送到 `main` 只运行 `ci.yml`，不会发布。
+- 发布步骤为 `npm ci` → `npm test` → `npm pack --dry-run` → `npm publish`，使用 GitHub Actions OIDC 可信发布（trusted publishing），不依赖长期 npm token；npm 账号需启用双因素认证，可信发布配置需在首次成功后 2 天内完成一次发布，否则会过期。
+- npm 包：https://www.npmjs.com/package/@aniu66y/dsh-tool-call-guard ；`latest` dist-tag 指向当前最新稳定版，标签发布成功后由 registry 更新。0.1.3 及以后版本的发布元数据带有 SLSA provenance 来源证明（以 registry 实际返回为准）。
+- 本插件不安装额外 npm 依赖；`publishConfig` 固定公开访问与 `https://registry.npmjs.org/`。从 Git 地址或本地目录安装时，页面若提示需重启 DSH，请完全退出后重启。

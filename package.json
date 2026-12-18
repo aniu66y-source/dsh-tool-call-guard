@@ -1,6 +1,6 @@
 {
    "name": "@aniu66y/dsh-tool-call-guard",
-    "version": "0.1.5",
+    "version": "0.1.6",
    "description": "Host-only DSH guard that blocks malformed streamed tool calls before session history and recovers with bounded retries.",
    "license": "MIT",
    "keywords": [
@@ -46,7 +46,7 @@
     "dsh": "^0.3.0-rc.2"
   },
   "scripts": {
-    "test": "node --test test/policy.test.mjs test/stats.test.mjs test/bundle.test.mjs test/client.test.mjs",
+    "test": "node --test test/policy.test.mjs test/stats.test.mjs test/engine.test.mjs test/bundle.test.mjs test/client.test.mjs",
     "test:dsh": "node scripts/run-dsh-tests.mjs",
     "test:all": "npm test && npm run test:dsh"
   },

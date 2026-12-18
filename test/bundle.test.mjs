@@ -47,7 +47,7 @@ test('bundle patch references the scoped package name and keeps the stable row i
   assert.match(row.name, /^@[^/]+\//, 'the row must use the installed package name, not an unscoped short name')
 })
 
-test('manifest declares the browser half and the host typert artifact, and ships their files', async () => {
+test('manifest declares the browser half and the host typert artifact, the client registers under scoped ids, and their files ship', async () => {
   const pkg = JSON.parse(await readText('package.json'))
   assert.equal(pkg.exports?.['./client'], './client.js')
   assert.equal(pkg.exports?.['./typert'], './typert.host.js')
@@ -61,7 +61,8 @@ test('manifest declares the browser half and the host typert artifact, and ships
   const clientSource = await readText('client.js')
   assert.match(clientSource, /plugins\.detail\.section/)
   assert.match(clientSource, /toolCallGuard/)
-  assert.match(clientSource, /@aniu66y\/dsh-tool-call-guard#tool-call-guard|plugins\.detail\.section/)
+  assert.match(clientSource, /id:\s*'@aniu66y\/dsh-tool-call-guard'/, 'the browser module must register under the scoped package id')
+  assert.match(clientSource, /id:\s*PACKAGE \+ '\.stats'/, 'the plugin page section must register under a package-scoped id')
   assert.equal(/require\(['"]@deepseek-ai\//.test(clientSource), false, 'the client must not load Harness Client packages as modules')
 })
 

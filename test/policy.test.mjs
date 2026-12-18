@@ -14,7 +14,9 @@ import {
   STATS_REFRESH_KEY,
   STATS_REFRESH_MODES,
   createBlockedErrorFinish,
+  createToolCallEvidence,
   createExhaustedFailure,
+  findMalformedToolCallDeltas,
   findMalformedToolCalls,
   hasMalformedToolCalls,
   isBlankToolField,
@@ -94,6 +96,122 @@ test('policy rejects a non-array assembled block list', () => {
   assert.throws(() => findMalformedToolCalls({}), TypeError)
 })
 
+test('rc.4 delta-only missing id is found in raw chunks with original evidence preserved', () => {
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, argumentsDelta: '{"q"' },
+    { type: 'tool-call-delta', index: 0, name: 'lookup', argumentsDelta: '1}' },
+  ]
+  assert.deepEqual(findMalformedToolCallDeltas(chunks), [
+    {
+      index: 0,
+      missingId: true,
+      missingName: false,
+      deltaCount: 2,
+      observedId: undefined,
+      observedName: undefined,
+    },
+  ])
+  assert.deepEqual(chunks[1], { type: 'tool-call-delta', index: 0, argumentsDelta: '{"q"' })
+})
+
+test('blank id values are preserved as evidence instead of the synthesized call-id', () => {
+  for (const id of ['', '  ', 0, null]) {
+    const findings = findMalformedToolCallDeltas([
+      { type: 'tool-call-delta', index: 2, id, name: 'lookup', argumentsDelta: '{}' },
+    ])
+    assert.equal(findings.length, 1)
+    assert.equal(findings[0].index, 2)
+    assert.equal(findings[0].missingId, true)
+    assert.equal(findings[0].observedId, id)
+  }
+  assert.equal(
+    findMalformedToolCallDeltas([
+      { type: 'tool-call-delta', index: 0, id: 'call-1', name: '  ', argumentsDelta: '{}' },
+    ])[0].observedName,
+    '  ',
+  )
+})
+
+test('legal continuation deltas never count as a missing id when an earlier delta supplied it', () => {
+  const chunks = [
+    { type: 'tool-call-delta', index: 0, id: 'call-real', name: 'lookup', argumentsDelta: '{' },
+    { type: 'tool-call-delta', index: 0, argumentsDelta: '"q":1' },
+    { type: 'tool-call-delta', index: 0, argumentsDelta: '}' },
+  ]
+  assert.deepEqual(findMalformedToolCallDeltas(chunks), [])
+})
+
+test('a complete block-end is authoritative over blank deltas', () => {
+  assert.deepEqual(findMalformedToolCallDeltas([
+    { type: 'tool-call-delta', index: 0, argumentsDelta: '{' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call-full', name: 'lookup', arguments: '{}' } },
+  ]), [])
+  assert.deepEqual(findMalformedToolCallDeltas([
+    { type: 'tool-call-delta', index: 0, id: 'call-real', name: 'lookup', argumentsDelta: '{}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call-real', name: '  ', arguments: '{}' } },
+  ]), [])
+})
+
+test('missing name is detected independently and reported with its first blank value', () => {
+  assert.deepEqual(findMalformedToolCallDeltas([
+    { type: 'tool-call-delta', index: 1, id: 'call-1', argumentsDelta: '{}' },
+    { type: 'tool-call-delta', index: 1, name: '', argumentsDelta: '' },
+  ]), [{
+    index: 1,
+    missingId: false,
+    missingName: true,
+    deltaCount: 2,
+    observedId: undefined,
+    observedName: undefined,
+  }])
+})
+
+test('delta inspection ignores non-tool chunks and rejects a non-array input', () => {
+  assert.deepEqual(findMalformedToolCallDeltas([
+    { type: 'text-delta', index: 0, text: 'hi' },
+    { type: 'reasoning-delta', index: 1, text: 'think' },
+    { type: 'block-end', index: 2, block: { type: 'text', text: 'done' } },
+  ]), [])
+  assert.throws(() => findMalformedToolCallDeltas(undefined), TypeError)
+  assert.throws(() => findMalformedToolCallDeltas({}), TypeError)
+})
+
+test('incremental evidence accumulator matches the batch form without retaining chunks', () => {
+  const chunks = [
+    { type: 'tool-call-delta', index: 0, id: 'call-real', name: 'lookup', argumentsDelta: '{' },
+    { type: 'tool-call-delta', index: 0, argumentsDelta: '"a":1' },
+    { type: 'tool-call-delta', index: 1, argumentsDelta: '{}' },
+  ]
+  const evidence = createToolCallEvidence()
+  for (const chunk of chunks) evidence.push(chunk)
+  evidence.push(null)
+  evidence.push({ type: 'text-delta', index: 2, text: 'ignored' })
+  assert.deepEqual(evidence.findings(), findMalformedToolCallDeltas(chunks))
+  assert.deepEqual(evidence.findings(), evidence.findings(), 'findings are repeatable without mutation')
+
+  const many = createToolCallEvidence()
+  for (let i = 0; i < 1000; i += 1) {
+    many.push({ type: 'tool-call-delta', index: 0, argumentsDelta: 'x' })
+  }
+  assert.deepEqual(many.findings(), [{
+    index: 0,
+    missingId: true,
+    missingName: true,
+    deltaCount: 1000,
+    observedId: undefined,
+    observedName: undefined,
+  }])
+})
+
+test('the first tool-call block-end wins, matching native assembler semantics', () => {
+  const chunks = [
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call-good', name: 'lookup', arguments: '{}' } },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: '', name: '', arguments: '{}' } },
+  ]
+  assert.deepEqual(findMalformedToolCallDeltas(chunks), [])
+})
+
 test('synthetic finish uses the custom EMPTY_TOOL_CALL error code and friendly message', () => {
   const finish = createBlockedErrorFinish()
   assert.deepEqual(finish, {
@@ -120,6 +238,14 @@ test('exhaustion failure explains the blocked batch and bounded retry result', (
   assert.match(failure.message, /自动重试 2 次后仍未恢复/)
   assert.match(createExhaustedFailure(5).message, /自动重试 5 次后仍未恢复/)
   assert.match(createExhaustedFailure(0).message, /自动重试未启用/)
+  // Zero retries must share the same user-facing guidance as a spent budget.
+  assert.equal(
+    createExhaustedFailure(0).message,
+    'Tool Call Guard 已拦截畸形的工具调用（工具 id 或 name 为空），自动重试未启用。请重新发送，或调整模型输出后继续。',
+  )
+  for (const retries of [0, 1, 5]) {
+    assert.match(createExhaustedFailure(retries).message, /请重新发送，或调整模型输出后继续。$/)
+  }
 })
 
 test('default config is two retries with one uniform 1000 ms delay', () => {

@@ -42,6 +42,10 @@ window.__ModuleLoader__.load({
     const REFRESH_MODES = [REFRESH_EACH_BLOCK, REFRESH_EVERY_5M, REFRESH_OFF]
     const REFRESH_MODE_DEFAULT = REFRESH_EACH_BLOCK
     const REFRESH_MODE_STORAGE_KEY = PACKAGE + '.statsRefresh'
+    // Remembers the projected value that was current when a failed save wrote
+    // the browser-local fallback. It lets a later configuration change win
+    // over a stale fallback instead of being hidden by it.
+    const REFRESH_MODE_OBSERVED_KEY = PACKAGE + '.statsRefreshObserved'
     const REFRESH_INTERVAL_MS = 300000 // the optional five-minute timer
     const WATCH_RETRY_LIMIT = 2 // transient-failure reconnect budget
     const WATCH_RETRY_BACKOFF_MS = 1000 // doubled on the second retry
@@ -149,6 +153,7 @@ window.__ModuleLoader__.load({
       refresh_opt_every5m: '每 5 分钟定时刷新',
       refresh_opt_off: '关闭自动刷新',
       refresh_mode_local: '此选择已保存在本浏览器（写入插件配置未成功，换浏览器后需重新选择）。',
+      refresh_mode_unpersisted: '插件配置写入未成功，且本浏览器存储不可用；刷新页面后该选择可能丢失。',
       settings_title: '重试设置',
       max_retries_label: '重试次数',
       max_retries_hint: '0–5 的整数，每个会话、Agent、回合、步骤独立计数；0 表示拦截后不自动重试。',
@@ -189,6 +194,7 @@ window.__ModuleLoader__.load({
       refresh_opt_every5m: 'Every 5 minutes',
       refresh_opt_off: 'Off (manual refresh only)',
       refresh_mode_local: 'Saved in this browser only; writing the plugin configuration failed, so other browsers need to choose again.',
+      refresh_mode_unpersisted: 'The plugin configuration write failed and this browser cannot store the choice; it may be lost on reload.',
       settings_title: 'Retry settings',
       max_retries_label: 'Retries',
       max_retries_hint: 'An integer from 0 through 5, counted independently per session, agent, turn, and step; 0 blocks without automatic retries.',
@@ -296,20 +302,80 @@ window.__ModuleLoader__.load({
       return REFRESH_MODES.includes(value) ? value : undefined
     }
 
-    function storedRefreshMode() {
+    /**
+     * Read the local fallback together with the projected value it reacted to.
+     * A fallback recorded against a different projection is retired at once:
+     * the configuration has changed (possibly in another browser) and the old
+     * choice must never revive if the projection later returns to that value.
+     */
+    function storedRefreshState(configured) {
       try {
-        return normalizeRefreshMode(window.localStorage?.getItem(REFRESH_MODE_STORAGE_KEY))
+        const storage = window.localStorage
+        if (!storage) return { mode: undefined, observed: undefined }
+        const mode = normalizeRefreshMode(storage.getItem(REFRESH_MODE_STORAGE_KEY))
+        const observed = normalizeRefreshMode(storage.getItem(REFRESH_MODE_OBSERVED_KEY))
+        if (mode !== undefined && configured !== undefined) {
+          const retired = observed !== undefined
+            ? observed !== configured
+            : configured !== REFRESH_MODE_DEFAULT // legacy entry without a marker
+          if (retired) {
+            storage.removeItem(REFRESH_MODE_STORAGE_KEY)
+            storage.removeItem(REFRESH_MODE_OBSERVED_KEY)
+            return { mode: undefined, observed: undefined }
+          }
+        }
+        return { mode, observed }
       } catch {
-        return undefined // storage can be unavailable in sandboxed frames
+        return { mode: undefined, observed: undefined } // storage can be unavailable in sandboxed frames
       }
     }
 
-    function persistStoredRefreshMode(mode) {
+    /**
+     * Write (or clear, with `mode === undefined`) the browser-local fallback.
+     * A plain mode string stays in the primary key so older saved choices keep
+     * working; the observed value lives in a companion key. Returns whether
+     * the storage actually accepted the operation, so the UI never claims a
+     * local save that did not happen.
+     */
+    function persistStoredRefreshMode(mode, observed) {
       try {
-        window.localStorage?.setItem(REFRESH_MODE_STORAGE_KEY, mode)
+        const storage = window.localStorage
+        if (!storage) return false
+        if (mode === undefined) {
+          storage.removeItem(REFRESH_MODE_STORAGE_KEY)
+          storage.removeItem(REFRESH_MODE_OBSERVED_KEY)
+          return true
+        }
+        storage.setItem(REFRESH_MODE_STORAGE_KEY, mode)
+        if (observed === undefined) storage.removeItem(REFRESH_MODE_OBSERVED_KEY)
+        else storage.setItem(REFRESH_MODE_OBSERVED_KEY, observed)
+        return true
       } catch {
-        // Best effort: the visible note still tells the user what happened.
+        return false
       }
+    }
+
+    /**
+     * The schema gives `statsRefresh` a default (`eachBlock`), so the projected
+     * value is always present and cannot alone distinguish an explicit choice
+     * from a default. A local fallback written after a failed save is honored
+     * while the projection still matches what was observed at that time (the
+     * schema default must not mask it on a remount). Once the projection
+     * changes, the configuration is authoritative and `storedRefreshState`
+     * retires the stale fallback so it cannot revive on a later remount.
+     */
+    function resolveRefreshMode(configured, local) {
+      if (local.mode !== undefined) {
+        if (local.observed === undefined) {
+          // Older entries have no observed marker; honor them only where the
+          // projection is absent or just the schema default, so an explicitly
+          // configured mode is never shadowed by a legacy cached choice.
+          if (configured === undefined || configured === REFRESH_MODE_DEFAULT) return local.mode
+        } else if (local.observed === configured) {
+          return local.mode
+        }
+      }
+      return configured ?? REFRESH_MODE_DEFAULT
     }
 
     function sleep(ms) {
@@ -566,10 +632,9 @@ window.__ModuleLoader__.load({
           const [note, setNote] = useState(null)
           const [modeOverride, setModeOverride] = useState(undefined) // undefined = follow snapshot/storage
           const [modeNote, setModeNote] = useState(null)
-          const refreshMode = modeOverride
-            ?? normalizeRefreshMode(snap.value?.statsRefresh)
-            ?? storedRefreshMode()
-            ?? REFRESH_MODE_DEFAULT
+          const configuredMode = normalizeRefreshMode(snap.value?.statsRefresh)
+          const localState = storedRefreshState(configuredMode)
+          const refreshMode = modeOverride ?? resolveRefreshMode(configuredMode, localState)
           useEffect(() => {
             if (!active) return undefined
             void refreshStats() // the first open always reads once, in every mode
@@ -628,14 +693,16 @@ window.__ModuleLoader__.load({
           /**
            * Persist the count-refresh mode out of the draft flow: the select
            * applies immediately and never touches the retry-settings draft.
-           * The plugin configuration wins when the Host accepts the write;
-           * otherwise the choice degrades to this browser's local storage so
-           * the mode still survives page reloads.
+           * The plugin configuration wins when the Host accepts the write
+           * (and any local fallback is cleared); otherwise the choice
+           * degrades to this browser's local storage, remembered against
+           * the projected value so a later configuration change wins.
            */
           function onRefreshModeChange(mode) {
             if (mode === undefined) return
             setModeOverride(mode)
             setModeNote(null)
+            const observed = configuredMode
             void (async () => {
               let persisted = false
               try {
@@ -646,11 +713,13 @@ window.__ModuleLoader__.load({
                 persisted = false
               }
               if (persisted) {
-                persistStoredRefreshMode(mode) // keep the fallback mirror consistent
+                // The configuration is now authoritative; a stale local
+                // choice must never shadow a write made here or elsewhere.
+                persistStoredRefreshMode(undefined)
                 return
               }
-              persistStoredRefreshMode(mode)
-              setModeNote(translate('refresh_mode_local'))
+              const localSaved = persistStoredRefreshMode(mode, observed)
+              setModeNote(translate(localSaved ? 'refresh_mode_local' : 'refresh_mode_unpersisted'))
             })()
           }
 

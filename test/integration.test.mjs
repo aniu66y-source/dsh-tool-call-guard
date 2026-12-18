@@ -8,10 +8,23 @@ import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import {
   BlockAssembler,
+  LlmAdapter,
   LlmError,
+  LlmRuntime,
+  createUserMessage,
   isAgentLoopRequest,
   markAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm'
+import { checkSessionLog } from '@deepseek-ai/dsh-session'
+import { SessionDataService, ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { AgentRegistry } from '@deepseek-ai/dsh-agent'
+import { ToolsService } from '@deepseek-ai/dsh-tools'
+import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { AgentLoop } from '@deepseek-ai/dsh-agent-loop'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
+import { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope'
 import * as Guard from '../index.js'
 import { installGuard } from '../src/engine.js'
 import { normalizeConfig } from '../src/policy.js'
@@ -1706,5 +1719,257 @@ test('a throwing or rejecting counter never changes interception behavior', asyn
       guard.dispose()
       await ctx.fiber.dispose()
     }
+  }
+})
+
+/**
+ * Real Agent Loop fixture. Every service below is the installed rc.4 implementation;
+ * only the model side is a scripted in-process LlmAdapter (no socket, no profile write).
+ * This deliberately exercises ReactLoopAgent's own step/retry/turn machinery instead of
+ * a hand-written stand-in loop.
+ */
+class MemorySessionDataService extends SessionDataService {
+  async createData(header, options) {
+    const log = checkSessionLog(
+      header.id, header, options.seed, options.inheritedEventCount, 'detached',
+    )
+    return new ArraySessionData(log, this)
+  }
+
+  async open(id) {
+    throw new Error(`real loop tests never reopen session "${id}"`)
+  }
+}
+
+class ScriptedLlmAdapter extends LlmAdapter {
+  constructor(script) {
+    super()
+    this.script = script
+    this.calls = 0
+  }
+
+  providerInfo(provider) {
+    return { id: provider, name: 'guard-real-loop-test' }
+  }
+
+  stream() {
+    const attempt = this.calls++
+    const chunks = this.script(attempt)
+    return (async function* () {
+      for (const chunk of chunks) yield chunk
+    })()
+  }
+}
+
+async function mountRealLoopGuard(config) {
+  const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolsService)
+  ctx.tools.setRoot(new NativeToolRegistry())
+  await ctx.plugin(LlmRuntime)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(AgentLoop)
+  const guardFiber = ctx.plugin(Guard, config)
+  await guardFiber
+  return { ctx, guardFiber }
+}
+
+function installScriptedModel(ctx, script) {
+  const adapter = new ScriptedLlmAdapter(script)
+  const dispose = ctx.llm.registerAdapter(['guard-real-loop'], adapter)
+  return { adapter, dispose }
+}
+
+function realLoopMalformedChunks() {
+  return [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: '', name: '', argumentsDelta: '{}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: '', name: '', arguments: '{}' } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+}
+
+function realLoopValidChunks(text) {
+  return [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text },
+    { type: 'block-end', index: 0, block: { type: 'text', text } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+}
+
+function observeRealLoop(ctx, agent) {
+  const events = []
+  const frames = []
+  const errors = []
+  const statuses = []
+  const foreignScopeFrames = []
+  const disposers = [
+    ctx.on('session/event', (session, event) => {
+      if (session?.id !== agent.id) return
+      if (['turn/start', 'step/start', 'step/end', 'turn/end', 'assistant/message', 'assistant/attempt'].includes(event.type)) {
+        events.push({ type: event.type, data: event.data })
+      }
+    }),
+    ctx.on('agent/assistant-stream', function (payload) {
+      frames.push({ frame: payload.frame, scope: carrierKeyOf(this) })
+    }),
+    ctx.on('agent/error', function (payload) {
+      errors.push({ error: payload.error, scope: carrierKeyOf(this) })
+    }),
+    ctx.on('agent/status', (payload) => statuses.push(payload.status)),
+  ]
+  // A listener owned by an unrelated scope must not receive the agent's scoped events.
+  const foreignScope = createScope(ctx, {})
+  disposers.push(foreignScope.ctx.on('agent/assistant-stream', () => foreignScopeFrames.push('frame')))
+  return {
+    events, frames, errors, statuses, foreignScopeFrames,
+    async stop() {
+      for (const dispose of disposers.splice(0)) dispose()
+      await foreignScope.dispose()
+    },
+  }
+}
+
+async function driveRealTurn(agent) {
+  agent.followup(createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'exercise the real loop' }],
+  }))
+  await agent.whenIdle()
+}
+
+test('real agent loop: a valid stream is passed through with real scope events and no interception', async () => {
+  const { ctx, guardFiber } = await mountRealLoopGuard({ maxRetries: 2, retryDelayMs: 500 })
+  let model
+  let handle
+  let observed
+  try {
+    const baseline = readStoredCount()
+    model = installScriptedModel(ctx, () => realLoopValidChunks('real loop ok'))
+    handle = await ctx.agents.create({
+      sessionId: 's-real-loop-valid',
+      agentOptions: { provider: 'guard-real-loop', model: 'mock' },
+    })
+    observed = observeRealLoop(ctx, handle.agent)
+    await driveRealTurn(handle.agent)
+
+    assert.equal(model.adapter.calls, 1, 'the real loop must issue exactly one model call')
+    assert.deepEqual(observed.statuses, ['running', 'idle'])
+    const types = observed.events.map((event) => event.type)
+    for (const type of ['turn/start', 'step/start', 'assistant/message', 'step/end', 'turn/end']) {
+      assert.ok(types.includes(type), `the real loop must emit ${type}`)
+    }
+    assert.deepEqual(observed.events.find((event) => event.type === 'turn/end').data.reason, { kind: 'completed' })
+    assert.ok(observed.frames.length > 0, 'the real loop must publish assistant-stream frames')
+    for (const frame of observed.frames) {
+      assert.equal(frame.scope, handle.agent, 'frames must carry the real agent scope carrier')
+    }
+    assert.deepEqual(observed.foreignScopeFrames, [], 'an unrelated scope must not observe agent frames')
+    assert.equal(observed.errors.length, 0)
+    await sleep(20)
+    assert.equal(readStoredCount(), baseline, 'a valid turn must not count as an interception')
+  } finally {
+    await observed?.stop()
+    await handle?.dispose()
+    await guardFiber.dispose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('real agent loop: an intercepted malformed attempt retries inside one real step and commits only the recovered message', async () => {
+  const { ctx, guardFiber } = await mountRealLoopGuard({ maxRetries: 2, retryDelayMs: 500 })
+  let model
+  let handle
+  let observed
+  let stopOutside
+  let outsideRequestErrors = 0
+  try {
+    const baseline = readStoredCount()
+    model = installScriptedModel(ctx, (attempt) => attempt === 0
+      ? realLoopMalformedChunks()
+      : realLoopValidChunks('recovered by guard'))
+    stopOutside = ctx.on('agent/request-error', () => { outsideRequestErrors += 1 })
+    handle = await ctx.agents.create({
+      sessionId: 's-real-loop-recovered',
+      agentOptions: { provider: 'guard-real-loop', model: 'mock' },
+    })
+    observed = observeRealLoop(ctx, handle.agent)
+    await driveRealTurn(handle.agent)
+    stopOutside()
+
+    assert.equal(model.adapter.calls, 2, 'one malformed attempt plus one recovered attempt')
+    assert.equal(outsideRequestErrors, 0, 'the guard must own EMPTY_TOOL_CALL and not delegate it')
+    const types = observed.events.map((event) => event.type)
+    assert.equal(types.filter((type) => type === 'turn/start').length, 1)
+    assert.equal(types.filter((type) => type === 'step/start').length, 1, 'the retry stays inside one real step')
+    assert.equal(types.filter((type) => type === 'step/end').length, 1)
+    assert.equal(types.filter((type) => type === 'turn/end').length, 1)
+    assert.deepEqual(observed.events.find((event) => event.type === 'turn/end').data.reason, { kind: 'completed' })
+
+    const committed = observed.events.filter((event) => event.type === 'assistant/message')
+    assert.equal(committed.length, 1, 'only the recovered assistant message is committed')
+    assert.deepEqual(committed[0].data.message.content, [{ type: 'text', text: 'recovered by guard' }])
+    assert.ok(observed.frames.some((frame) => frame.frame.type === 'start'))
+    assert.ok(observed.frames.some((frame) => frame.frame.type === 'end'))
+    for (const frame of observed.frames) assert.equal(frame.scope, handle.agent)
+    assert.deepEqual(observed.foreignScopeFrames, [])
+    assert.equal(observed.errors.length, 0)
+    await waitForCount(baseline + 1)
+  } finally {
+    stopOutside?.()
+    await observed?.stop()
+    await handle?.dispose()
+    await guardFiber.dispose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('real agent loop: exhausted retries end the turn with the guard error through real agent/error scope events', async () => {
+  const { ctx, guardFiber } = await mountRealLoopGuard({ maxRetries: 1, retryDelayMs: 500 })
+  let model
+  let handle
+  let observed
+  let stopOutside
+  let outsideRequestErrors = 0
+  try {
+    const baseline = readStoredCount()
+    model = installScriptedModel(ctx, () => realLoopMalformedChunks())
+    stopOutside = ctx.on('agent/request-error', () => { outsideRequestErrors += 1 })
+    handle = await ctx.agents.create({
+      sessionId: 's-real-loop-exhausted',
+      agentOptions: { provider: 'guard-real-loop', model: 'mock' },
+    })
+    observed = observeRealLoop(ctx, handle.agent)
+    await driveRealTurn(handle.agent)
+    stopOutside()
+
+    assert.equal(model.adapter.calls, 2, 'first attempt plus one retry')
+    assert.equal(outsideRequestErrors, 0, 'the guard must not delegate its own terminal failure')
+    const types = observed.events.map((event) => event.type)
+    assert.equal(types.filter((type) => type === 'step/start').length, 1)
+    assert.equal(types.filter((type) => type === 'turn/end').length, 1)
+    const turnEnd = observed.events.find((event) => event.type === 'turn/end')
+    assert.equal(turnEnd.data.reason.kind, 'error')
+    assert.equal(turnEnd.data.reason.error.code, EMPTY)
+    assert.match(turnEnd.data.reason.error.message, /Tool Call Guard/)
+    assert.match(turnEnd.data.reason.error.message, /自动重试 1 次后仍未恢复/)
+    assert.equal(types.filter((type) => type === 'assistant/message').length, 0, 'no assistant message may be committed')
+
+    assert.equal(observed.errors.length, 1, 'the real loop emits one agent/error for the failed turn')
+    assert.equal(observed.errors[0].error.code, EMPTY)
+    assert.equal(observed.errors[0].scope, handle.agent, 'agent/error carries the real agent scope carrier')
+    assert.deepEqual(observed.statuses, ['running', 'idle'])
+    assert.deepEqual(observed.foreignScopeFrames, [])
+    await waitForCount(baseline + 2)
+  } finally {
+    stopOutside?.()
+    await observed?.stop()
+    await handle?.dispose()
+    await guardFiber.dispose()
+    await ctx.fiber.dispose()
   }
 })

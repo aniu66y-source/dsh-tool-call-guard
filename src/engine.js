@@ -11,9 +11,11 @@
  */
 
 import {
+  BLOCKED_FAILURE_MESSAGE,
   EMPTY_TOOL_CALL_CODE,
   LEGACY_RETRY_DELAYS_KEY,
   createBlockedErrorFinish,
+  createToolCallEvidence,
   createExhaustedFailure,
   findMalformedToolCalls,
   normalizeConfig,
@@ -248,16 +250,42 @@ export function installGuard(ctx, rawConfig, deps) {
     })
   }
 
-  function blockedSummary(findings) {
-    return findings.map((finding) => {
+  // Only tool-call identity fields are ever rendered: no arguments, text, or
+  // user content reaches a log line, and each value is capped for privacy.
+  const EVIDENCE_MAX_CHARS = 120
+  function describeEvidence(value) {
+    if (value === undefined) return 'undefined'
+    let text
+    try {
+      text = JSON.stringify(value)
+      if (text === undefined) text = typeof value === 'string' ? value : String(value)
+    } catch {
+      try { text = String(value) } catch { return '<unrenderable>' }
+    }
+    return text.length > EVIDENCE_MAX_CHARS ? `${text.slice(0, EVIDENCE_MAX_CHARS - 1)}…` : text
+  }
+
+  function blockedSummary(blockFindings, deltaFindings) {
+    const parts = blockFindings.map((finding) => {
       const missing = [finding.missingId ? 'id' : '', finding.missingName ? 'name' : ''].filter(Boolean).join('+')
       return `#${finding.position}:${missing}`
-    }).join(',')
+    })
+    for (const finding of deltaFindings) {
+      const missing = [finding.missingId ? 'id' : '', finding.missingName ? 'name' : ''].filter(Boolean).join('+')
+      parts.push(
+        `delta#${describeEvidence(finding.index)}:${missing}`
+        + `(id=${describeEvidence(finding.observedId)},name=${describeEvidence(finding.observedName)},deltas=${finding.deltaCount})`,
+      )
+    }
+    return parts.join(',')
   }
 
   function guardStream(options, source) {
     return (async function* guardedStream() {
       const assembler = new BlockAssembler()
+      // Keep bounded per-index identity evidence: rc.4 synthesizes an id for
+      // a delta that never carried one, so blocks() alone cannot prove malice.
+      const evidence = createToolCallEvidence()
       const sessionId = options?.sessionId === undefined || options.sessionId === null
         ? undefined
         : String(options.sessionId)
@@ -265,6 +293,7 @@ export function installGuard(ctx, rawConfig, deps) {
       let finishSeen = false
 
       for await (const chunk of source) {
+        evidence.push(chunk)
         assembler.push(chunk)
         if (chunk?.type === 'finish') {
           heldFinish = chunk
@@ -285,15 +314,20 @@ export function installGuard(ctx, rawConfig, deps) {
 
       // Native BlockAssembler semantics: block-end is authoritative, open
       // blocks assemble from deltas, and max-tokens drops tool-call blocks.
-      const findings = findMalformedToolCalls(assembler.blocks())
-      if (findings.length === 0) {
+      const blockFindings = findMalformedToolCalls(assembler.blocks())
+      // A truncated stream drops tool calls natively and must stay untouched;
+      // never turn its original (blank) deltas into a guard interception.
+      const deltaFindings = assembler.finish?.kind === 'max-tokens'
+        ? []
+        : evidence.findings()
+      if (blockFindings.length === 0 && deltaFindings.length === 0) {
         if (sessionId !== undefined) clearSessionStates(sessionId)
         if (finishSeen) yield heldFinish
         return
       }
 
       const state = sessionId === undefined ? undefined : activeBySession.get(sessionId)
-      const summary = blockedSummary(findings)
+      const summary = blockedSummary(blockFindings, deltaFindings)
       log(
         'warn',
         'tool-call-guard: blocked malformed tool-call batch (session=%s, retriesUsed=%s, malformed=%s)',
@@ -327,7 +361,12 @@ export function installGuard(ctx, rawConfig, deps) {
 
       // Hold the original successful finish indefinitely; emit only the
       // synthetic error finish so no assistant message is committed.
-      yield createBlockedErrorFinish()
+      // With retries disabled the first interception is the terminal error;
+      // use the same exhausted wording everywhere instead of two variants.
+      const blockedMessage = config.maxRetries === 0
+        ? createExhaustedFailure(0).message
+        : BLOCKED_FAILURE_MESSAGE
+      yield createBlockedErrorFinish(blockedMessage)
     })()
   }
 

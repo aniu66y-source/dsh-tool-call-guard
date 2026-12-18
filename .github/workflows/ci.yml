@@ -1,8 +1,8 @@
 # Security CI: runs on every push to main and on pull requests.
-# Unit tests run on plain Node.js; the DSH runtime integration tests
-# (`npm run test:dsh`) require the local Desktop DSH installation and are
-# intentionally not part of CI (see README, "测试与验收对照").
-# `npm pack --dry-run` guards the published tarball contents.
+# Unit tests run on plain Node.js (including the engine unit tests); the DSH
+# runtime integration tests (`npm run test:dsh`) require the local Desktop DSH
+# installation and are intentionally not part of CI (see README,
+# "测试与验收对照"). `npm pack --dry-run` guards the published tarball contents.
 name: CI
 
 on:
@@ -14,9 +14,16 @@ on:
 permissions:
   contents: read
 
+# Cancel a superseded run on the same ref so the reported status always
+# belongs to the newest commit; the timeout keeps a hung runner from blocking.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
 
@@ -24,10 +31,11 @@ jobs:
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
 
       - run: npm ci
 
-      - name: Run policy unit tests
+      - name: Run plain-Node unit tests
         run: npm test
 
       - name: Verify packed contents (local-only design doc and node_modules must be excluded)

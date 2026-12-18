@@ -18,6 +18,23 @@ const DEFAULT_SNAPSHOT = {
   writable: true,
 }
 
+// The shape the real Host settings form projects: the schema default for
+// statsRefresh is injected even when the raw profile row has no such key.
+const REAL_SHAPE_SNAPSHOT = {
+  status: 'ready',
+  value: { maxRetries: 2, statsRefresh: 'eachBlock' },
+  writable: true,
+}
+const OBSERVED_KEY = `${PACKAGE}.statsRefreshObserved`
+
+function makeBrokenStorage() {
+  return {
+    getItem() { throw new Error('localStorage blocked') },
+    setItem() { throw new Error('localStorage blocked') },
+    removeItem() { throw new Error('localStorage blocked') },
+  }
+}
+
 function baseReactMock() {
   return {
     createElement(type, props, ...children) {
@@ -80,17 +97,18 @@ function makeTimers() {
   }
 }
 
-async function loadClient(reactMock = baseReactMock(), { storageSeed } = {}) {
+async function loadClient(reactMock = baseReactMock(), { storageSeed, storage } = {}) {
   const source = await readFile(path.join(root, 'client.js'), 'utf8')
   let definition
   const timers = makeTimers()
+  const sessionStorage = storage ?? makeStorage(storageSeed)
   const windowShim = {
     __ModuleLoader__: {
       load(input) {
         definition = input
       },
     },
-    localStorage: makeStorage(storageSeed),
+    localStorage: sessionStorage,
   }
   const sandbox = {
     window: windowShim,
@@ -111,7 +129,7 @@ async function loadClient(reactMock = baseReactMock(), { storageSeed } = {}) {
     if (specifier === 'react') return reactMock
     throw new Error(`unexpected require: ${specifier}`)
   })
-  return { module, requested, timers, storage: windowShim.localStorage }
+  return { module, requested, timers, storage: sessionStorage }
 }
 
 function makeForm(snapshot, { setResult = true } = {}) {
@@ -405,7 +423,7 @@ function createHarness(getPanel, props, { runEffects = false } = {}) {
   return { reactMock, settle, fire, disposeEffects, get tree() { return tree } }
 }
 
-async function mountPanel({ formSnapshot = DEFAULT_SNAPSHOT, form, remote, runEffects = false, storageSeed } = {}) {
+async function mountPanel({ formSnapshot = DEFAULT_SNAPSHOT, form, remote, runEffects = false, storageSeed, storage } = {}) {
   const context = makeContext({ formSnapshot, form, remote })
   let Panel = null
   const harness = createHarness(
@@ -413,11 +431,11 @@ async function mountPanel({ formSnapshot = DEFAULT_SNAPSHOT, form, remote, runEf
     { subject: { kind: 'bundle', pkg: { name: PACKAGE } } },
     { runEffects },
   )
-  const { module, timers, storage } = await loadClient(harness.reactMock, { storageSeed })
+  const { module, timers, storage: sessionStorage } = await loadClient(harness.reactMock, { storageSeed, storage })
   module.apply(context.ctx)
   Panel = context.records.registrations[0].component
   await harness.settle()
-  return { ...context, harness, timers, storage, tree: harness.tree }
+  return { ...context, harness, timers, storage: sessionStorage, tree: harness.tree }
 }
 
 test('client module registers slot, locale dictionaries, and the row configuration form', async () => {
@@ -819,6 +837,139 @@ test('a rejected statsRefresh write degrades to browser-local persistence with a
   )
 })
 
+test('a failed statsRefresh save keeps its browser fallback across a remount despite the schema default', async () => {
+  // The real projection always contains statsRefresh: 'eachBlock' (schema
+  // default), even though the failed write left the raw row unchanged.
+  const first = await mountPanel({
+    formSnapshot: REAL_SHAPE_SNAPSHOT,
+    form: makeForm(REAL_SHAPE_SNAPSHOT, { setResult: false }),
+  })
+  await first.harness.fire(findElement(first.harness.tree, isModeSelect), 'onChange', { target: { value: 'off' } })
+
+  assert.deepEqual(first.form.calls, [['statsRefresh', 'off']])
+  assert.equal(first.storage.getItem(STORAGE_KEY), 'off', 'the failed choice is stored locally')
+  assert.equal(first.storage.getItem(OBSERVED_KEY), 'eachBlock', 'the projected value at write time is remembered')
+  assert.equal(findElement(first.harness.tree, isModeSelect).props.value, 'off')
+
+  // A remount starts with a fresh component (no modeOverride) but the same
+  // localStorage and the same schema-projected snapshot. The default must not
+  // mask the local fallback.
+  const second = await mountPanel({
+    formSnapshot: REAL_SHAPE_SNAPSHOT,
+    storage: first.storage,
+  })
+  assert.equal(findElement(second.harness.tree, isModeSelect).props.value, 'off', 'the local fallback survives the remount')
+  assert.equal(second.form.calls.length, 0, 'a remount does not write configuration by itself')
+})
+
+test('a successful statsRefresh write clears the browser fallback so the configuration wins on remount', async () => {
+  const storage = makeStorage({ [STORAGE_KEY]: 'off', [OBSERVED_KEY]: 'eachBlock' })
+  const form = makeForm(REAL_SHAPE_SNAPSHOT, { setResult: true })
+  const first = await mountPanel({ formSnapshot: REAL_SHAPE_SNAPSHOT, form, storage })
+
+  await first.harness.fire(findElement(first.harness.tree, isModeSelect), 'onChange', { target: { value: 'every5m' } })
+  assert.deepEqual(form.calls, [['statsRefresh', 'every5m']])
+  assert.equal(storage.getItem(STORAGE_KEY), null, 'a successful write clears the fallback mode')
+  assert.equal(storage.getItem(OBSERVED_KEY), null, 'a successful write clears the observed marker')
+  assert.equal(
+    textsOf(first.harness.tree).includes('此选择已保存在本浏览器（写入插件配置未成功，换浏览器后需重新选择）。'),
+    false,
+    'no degradation note on a successful write',
+  )
+
+  const configured = {
+    status: 'ready',
+    value: { maxRetries: 2, statsRefresh: 'every5m' },
+    writable: true,
+  }
+  const second = await mountPanel({ formSnapshot: configured, storage })
+  assert.equal(findElement(second.harness.tree, isModeSelect).props.value, 'every5m', 'the configured value is followed')
+})
+
+test('a changed projected mode outranks a stale browser fallback', async () => {
+  const storage = makeStorage({ [STORAGE_KEY]: 'off', [OBSERVED_KEY]: 'eachBlock' })
+  const configured = {
+    status: 'ready',
+    value: { maxRetries: 2, statsRefresh: 'every5m' }, // written successfully, possibly in another browser
+    writable: true,
+  }
+  const panel = await mountPanel({ formSnapshot: configured, storage })
+
+  assert.equal(findElement(panel.harness.tree, isModeSelect).props.value, 'every5m', 'the newer configuration wins')
+  assert.equal(storage.getItem(STORAGE_KEY), null, 'the stale fallback is retired from storage')
+  assert.equal(storage.getItem(OBSERVED_KEY), null, 'the stale observed marker is retired too')
+  assert.equal(
+    textsOf(panel.harness.tree).includes('此选择已保存在本浏览器（写入插件配置未成功，换浏览器后需重新选择）。'),
+    false,
+    'a stale fallback never shows a degradation note',
+  )
+  assert.equal(panel.form.calls.length, 0, 'resolving the conflict writes nothing')
+})
+
+test('a retired browser fallback never revives when the host projection returns to its old value', async () => {
+  const storage = makeStorage({ [STORAGE_KEY]: 'off', [OBSERVED_KEY]: 'eachBlock' })
+  const changed = {
+    status: 'ready',
+    value: { maxRetries: 2, statsRefresh: 'every5m' },
+    writable: true,
+  }
+  const first = await mountPanel({ formSnapshot: changed, storage })
+  assert.equal(findElement(first.harness.tree, isModeSelect).props.value, 'every5m')
+  assert.equal(storage.getItem(STORAGE_KEY), null, 'the projection change retires the fallback')
+
+  // The projection later returns to the exact value the fallback observed.
+  // Without retirement this would resurrect the stale 'off' choice.
+  const second = await mountPanel({ formSnapshot: REAL_SHAPE_SNAPSHOT, storage })
+  assert.equal(
+    findElement(second.harness.tree, isModeSelect).props.value,
+    'eachBlock',
+    'the retired fallback stays gone even when its observed value returns',
+  )
+})
+
+test('a legacy unmarked fallback is retired by a non-default projection and stays retired', async () => {
+  // Older builds wrote only the plain mode string, with no observed marker.
+  const storage = makeStorage({ [STORAGE_KEY]: 'off' })
+  const changed = {
+    status: 'ready',
+    value: { maxRetries: 2, statsRefresh: 'every5m' },
+    writable: true,
+  }
+  const first = await mountPanel({ formSnapshot: changed, storage })
+  assert.equal(findElement(first.harness.tree, isModeSelect).props.value, 'every5m')
+  assert.equal(storage.getItem(STORAGE_KEY), null, 'the ignored legacy entry is retired')
+
+  const second = await mountPanel({ formSnapshot: REAL_SHAPE_SNAPSHOT, storage })
+  assert.equal(findElement(second.harness.tree, isModeSelect).props.value, 'eachBlock', 'the legacy choice cannot revive')
+})
+
+test('an unavailable localStorage never masks a valid mode and keeps the page renderable', async () => {
+  const panel = await mountPanel({
+    formSnapshot: REAL_SHAPE_SNAPSHOT,
+    form: makeForm(REAL_SHAPE_SNAPSHOT, { setResult: false }),
+    storage: makeBrokenStorage(),
+  })
+  await panel.harness.fire(findElement(panel.harness.tree, isModeSelect), 'onChange', { target: { value: 'off' } })
+  assert.equal(findElement(panel.harness.tree, isModeSelect).props.value, 'off', 'the in-memory choice still applies')
+  assert.equal(
+    textsOf(panel.harness.tree).includes('插件配置写入未成功，且本浏览器存储不可用；刷新页面后该选择可能丢失。'),
+    true,
+    'a storage failure is reported honestly instead of claiming a local save',
+  )
+  assert.equal(
+    textsOf(panel.harness.tree).includes('此选择已保存在本浏览器（写入插件配置未成功，换浏览器后需重新选择）。'),
+    false,
+    'no claim of a browser-local save when storage threw',
+  )
+
+  // With no storage to read, a remount simply follows the projected default.
+  const remounted = await mountPanel({
+    formSnapshot: REAL_SHAPE_SNAPSHOT,
+    storage: makeBrokenStorage(),
+  })
+  assert.equal(findElement(remounted.harness.tree, isModeSelect).props.value, 'eachBlock')
+})
+
 test('eachBlock mode reads once, holds exactly one watch stream, and applies every pushed total', async () => {
   const handle = makeWatchHandle()
   const { remote, events } = makeRemote({
@@ -1001,6 +1152,37 @@ test('switching between modes tears down and rebuilds exactly one live channel',
   await harness.settle()
   assert.equal(events.watchCalls, 2, 'returning to eachBlock opens exactly one fresh stream')
   assert.equal(handles[1].returnCalled, false, 'the fresh stream stays connected')
+})
+
+test('a browser-local fallback drives exactly one channel and tears it down cleanly', async () => {
+  const storage = makeStorage({ [STORAGE_KEY]: 'every5m', [OBSERVED_KEY]: 'eachBlock' })
+  const handle = makeWatchHandle()
+  const { remote, events } = makeRemote({
+    statsImpl: () => Promise.resolve({ ok: true, value: { totalBlocked: 3 } }),
+    watchImpl: () => handle,
+  })
+  const panel = await mountPanel({
+    formSnapshot: REAL_SHAPE_SNAPSHOT,
+    form: makeForm(REAL_SHAPE_SNAPSHOT, { setResult: true }),
+    storage,
+    remote,
+    runEffects: true,
+  })
+
+  // The fallback (not the schema default) decides which channel is live.
+  assert.equal(findElement(panel.harness.tree, isModeSelect).props.value, 'every5m')
+  assert.equal(events.watchCalls, 0, 'the timer mode opens no watch stream')
+  assert.equal(panel.timers.record.intervals.size, 1, 'the fallback mode registers its timer')
+
+  await panel.harness.fire(findElement(panel.harness.tree, isModeSelect), 'onChange', { target: { value: 'eachBlock' } })
+  await panel.harness.settle()
+  assert.equal(events.watchCalls, 1, 'switching to eachBlock opens exactly one stream')
+  assert.equal(panel.timers.record.intervals.size, 0, 'the previous timer is cleared')
+  assert.equal(handle.returnCalled, false, 'the fresh stream stays connected')
+
+  await panel.harness.disposeEffects()
+  await panel.harness.settle()
+  assert.equal(handle.returnCalled, true, 'unmount disposes the Host stream')
 })
 
 test('a broken watch stream retries twice with reconnect reads, then stops with a visible note', async () => {

@@ -120,6 +120,98 @@ export function hasMalformedToolCalls(blocks) {
 }
 
 /**
+ * Incremental tool-call identity evidence for one stream attempt. DSH
+ * 0.3.0-rc.4's BlockAssembler synthesizes `call-<index>` whenever a
+ * `tool-call-delta` carries a nullish id, so assembled blocks alone hide the
+ * original defect. This accumulator keeps only per-index facts, never the
+ * raw chunk list, so a long stream cannot grow memory without bound.
+ *
+ * A missing id on a continuation delta is legal when an earlier delta for
+ * the same index supplied a non-blank id. A `block-end` carrying a tool-call
+ * block is authoritative for that index, and only the first one counts — the
+ * same rule the native assembler uses. Truncated and errored streams are
+ * handled by the caller's finish logic and are never inspected here.
+ * @returns {{push: (chunk: unknown) => void, findings: () => object[]}} bounded accumulator.
+ */
+export function createToolCallEvidence() {
+  /** @type {Map<unknown, object>} */
+  const byIndex = new Map()
+  return {
+    push(chunk) {
+      if (chunk === null || typeof chunk !== 'object') return
+      const isToolDelta = chunk.type === 'tool-call-delta'
+      const isToolBlockEnd = chunk.type === 'block-end'
+        && chunk.block !== null && typeof chunk.block === 'object'
+        && chunk.block.type === 'tool-call'
+      if (!isToolDelta && !isToolBlockEnd) return
+      let entry = byIndex.get(chunk.index)
+      if (entry === undefined) {
+        entry = {
+          index: chunk.index,
+          hasId: false,
+          hasName: false,
+          blankIdSeen: false,
+          blankNameSeen: false,
+          observedId: undefined,
+          observedName: undefined,
+          deltaCount: 0,
+        }
+        byIndex.set(chunk.index, entry)
+      }
+      if (isToolDelta) {
+        entry.deltaCount += 1
+        if (!isBlankToolField(chunk.id)) {
+          entry.hasId = true
+        } else if (!entry.blankIdSeen) {
+          entry.blankIdSeen = true
+          entry.observedId = chunk.id
+        }
+        if (!isBlankToolField(chunk.name)) {
+          entry.hasName = true
+        } else if (!entry.blankNameSeen) {
+          entry.blankNameSeen = true
+          entry.observedName = chunk.name
+        }
+      } else if (entry.block === undefined) {
+        entry.block = chunk.block
+      }
+    },
+    findings() {
+      const findings = []
+      for (const entry of byIndex.values()) {
+        const blockIdOk = entry.block !== undefined && !isBlankToolField(entry.block.id)
+        const blockNameOk = entry.block !== undefined && !isBlankToolField(entry.block.name)
+        const missingId = !entry.hasId && !blockIdOk
+        const missingName = !entry.hasName && !blockNameOk
+        if (missingId || missingName) {
+          findings.push({
+            index: entry.index,
+            missingId,
+            missingName,
+            deltaCount: entry.deltaCount,
+            observedId: entry.observedId,
+            observedName: entry.observedName,
+          })
+        }
+      }
+      return findings
+    },
+  }
+}
+
+/**
+ * Batch form of {@link createToolCallEvidence} for plain chunk arrays.
+ * @param {readonly object[]} chunks - raw stream chunks seen before the finish.
+ * @returns {object[]} findings, empty when every tool call had real identity.
+ */
+export function findMalformedToolCallDeltas(chunks) {
+  if (!Array.isArray(chunks)) throw new TypeError('chunks must be an array')
+  const evidence = createToolCallEvidence()
+  for (const chunk of chunks) evidence.push(chunk)
+  return evidence.findings()
+}
+
+/**
  * Build the terminal error finish that replaces a malformed successful finish.
  * @param {string} [message] - diagnostic failure message.
  * @returns {{type: 'finish', reason: {kind: 'error', failure: {message: string, code: string}}}} synthetic finish chunk.
@@ -142,7 +234,7 @@ export function createBlockedErrorFinish(message = BLOCKED_FAILURE_MESSAGE) {
  */
 export function createExhaustedFailure(maxRetries) {
   const message = maxRetries === 0
-    ? 'Tool Call Guard 已拦截畸形的工具调用（工具 id 或 name 为空），自动重试未启用。请重新发送或调整输入。'
+    ? 'Tool Call Guard 已拦截畸形的工具调用（工具 id 或 name 为空），自动重试未启用。请重新发送，或调整模型输出后继续。'
     : `Tool Call Guard 已拦截畸形的工具调用（工具 id 或 name 为空），自动重试 ${maxRetries} 次后仍未恢复。`
       + '请重新发送，或调整模型输出后继续。'
   return { message, code: EMPTY_TOOL_CALL_CODE }
